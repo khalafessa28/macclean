@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+dist/
+build/
+
+# Virtual environments (.venv is a symlink to .venv.nosync so iCloud skips it)
+.venv
+.venv.nosync/
+
+# macOS
+.DS_Store
+
+# Local editor / agent settings
+.claude/
