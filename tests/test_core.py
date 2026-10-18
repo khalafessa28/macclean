@@ -133,3 +133,13 @@ def test_compare_reports_growth_and_free_space():
     assert diff["days"] == 7
     assert diff["free_delta"] == -2_000_000_000
     assert diff["grown"][0]["delta"] == 2_000_000_000
+
+
+def test_display_command_matches_what_the_cleanup_does():
+    def f(**kw):
+        return Finding(id="a", title="a", path="/Users/old one", size=1, level=REVIEW, category="c", why="",
+                       effect="", **kw)
+    assert display_command(f(mode="item", admin=True)) == 'sudo rm -rf "/Users/old one"'
+    assert display_command(f(mode="contents", admin=True)).startswith('sudo find "/Users/old one" -mindepth 1')
+    items = [{"path": "/a/Cache", "size": 1}, {"path": "/a/GPUCache", "size": 1}]
+    assert display_command(f(mode="items", items=items)) == 'trash "/a/Cache" "/a/GPUCache"'

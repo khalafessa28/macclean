@@ -29,6 +29,17 @@ def disk_overview() -> dict:
     return {"total": total, "free": free, "used": total - free, "volumes": volumes}
 
 
+def free_space() -> int | None:
+    """Free space right now, measured the same way as the scan."""
+    try:
+        return disk_overview()["free"]
+    except Exception:  # diskutil missing or its output changed
+        try:
+            return shutil.disk_usage(HOME).free
+        except OSError:
+            return None
+
+
 def local_snapshots() -> list[str]:
     r = run(["tmutil", "listlocalsnapshots", "/"])
     return [line.strip() for line in r.out.splitlines() if line.strip().startswith("com.apple.")]
@@ -88,6 +99,11 @@ def terminal_app_name() -> str:
     if os.environ.get("TERMINAL_EMULATOR", "").startswith("JetBrains"):
         return "PyCharm"
     return names.get(prog, prog or "Terminal")
+
+
+def app_running(pattern: str) -> bool:
+    """Whether a running program's command line matches `pattern` (an extended regex)."""
+    return run(["pgrep", "-f", pattern], timeout=10).ok
 
 
 def admin_ready() -> bool:
@@ -190,14 +206,20 @@ def unavailable_simulators() -> int:
 _BREW_FREE = re.compile(r"free approximately ([\d.,]+)\s*([KMGT]?B)")
 
 
+BREW_ENV = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1"}
+
+
+def brew_path() -> str | None:
+    return shutil.which("brew") or ("/opt/homebrew/bin/brew" if Path("/opt/homebrew/bin/brew").exists() else None)
+
+
 def homebrew_cleanup_estimate() -> tuple[int, str] | None:
     """Bytes `brew cleanup --prune=all` would free, and the cache folder it uses."""
-    brew = shutil.which("brew") or ("/opt/homebrew/bin/brew" if Path("/opt/homebrew/bin/brew").exists() else None)
+    brew = brew_path()
     if not brew:
         return None
-    env = {"HOMEBREW_NO_AUTO_UPDATE": "1", "HOMEBREW_NO_ENV_HINTS": "1"}
-    r = run([brew, "cleanup", "-n", "--prune=all"], timeout=180, env=env)
-    cache = run([brew, "--cache"], timeout=30, env=env).out.strip()
+    r = run([brew, "cleanup", "-n", "--prune=all"], timeout=180, env=BREW_ENV)
+    cache = run([brew, "--cache"], timeout=30, env=BREW_ENV).out.strip()
     m = _BREW_FREE.search(r.out)
     size = 0
     if m:

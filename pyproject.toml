@@ -1,10 +1,13 @@
 [project]
 name = "macclean"
-version = "0.1.0"
-description = "macOS disk space auditor: scans your Mac and explains, in plain Arabic, what can be cleaned."
+version = "0.2.0"
+description = "macOS disk space auditor and cleaner: scans your Mac, explains in plain Arabic what can be cleaned, and deletes what you approve (to the Trash first)."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["rich>=13.7"]
+dependencies = [
+    "rich>=13.7",
+    "textual>=8.2.8",
+]
 
 [project.scripts]
 macclean = "macclean.cli:main"

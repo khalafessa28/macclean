@@ -1,10 +1,11 @@
 # macclean — notes for Claude Code
 
-macOS disk space auditor. Python 3.11+, `rich`, managed with `uv`. Spec: [docs/SPEC.md](docs/SPEC.md). Status and decisions: [docs/PROGRESS.md](docs/PROGRESS.md).
+macOS disk space auditor and cleaner. Python 3.11+, `rich` and `textual`, managed with `uv`. Spec: [docs/SPEC.md](docs/SPEC.md). Status and decisions: [docs/PROGRESS.md](docs/PROGRESS.md).
 
 - Talk to the owner in Arabic; code, comments and file names in English.
 - Terminal output: short plain English only. macOS Terminal breaks Arabic, so all Arabic explanations go in the HTML report (`src/macclean/report.py`).
-- User-facing Arabic strings live in `rules.py`, `scanner.py` and `report.py`. Keep them simple, with no jargon.
+- Every item is explained twice: Arabic (`title`, `why`, `effect`) for the report and plain English (`en` in `rules.py`, `*_en` in `scanner.py`) for the terminal list (`browser.py`). Add both when adding an item.
+- User-facing Arabic strings live in `rules.py`, `scanner.py` and `report.py`; English terminal strings in `ui.py`, `browser.py`, `cleaner.py` and `cli.py`. Keep them simple, with no jargon.
 - Never classify Xcode, Claude or PyCharm data as "safe" (`rules.PROTECTED_APPS`).
-- Scanning is read-only. Deletion (next stage) needs per-item confirmation, prefers the Trash (`/usr/bin/trash`), and logs every action.
+- Scanning is read-only. Deletion (`cleaner.py`) needs per-item confirmation, prefers the Trash (`/usr/bin/trash`), checks every path again (`cleaner.check_path`), and records every action in the SQLite history (`store.py`) and the log file. Only commands in `cleaner.RUNNABLE` are ever run.
 - Tests: `uv run pytest`. Installed command: `uv tool install --editable .` → `macclean`.

@@ -1,18 +1,23 @@
 """What the user sees in the terminal: short, plain English.
 
 macOS Terminal cannot display Arabic reliably (letters get dropped or reordered), so the
-terminal only shows a menu, progress and a short summary. The full explanation, in Arabic,
-is the HTML report (report.py).
+terminal shows the menu, progress, the list of items (browser.py), the cleanup history and
+short summaries. The full explanation, in Arabic, is the HTML report (report.py).
 """
 
 from __future__ import annotations
 
+from datetime import datetime
+
 from rich.console import Console
+from rich.padding import Padding
 from rich.progress import Progress, SpinnerColumn, TextColumn, TimeElapsedColumn
+from rich.table import Table
 from rich.text import Text
 
+from macclean import cleaner
 from macclean.rules import MB, REVIEW, SAFE
-from macclean.util import human
+from macclean.util import human, tilde
 
 console = Console(highlight=False)
 
@@ -66,9 +71,9 @@ def ask_yes_no(question: str, default: bool = True) -> bool:
         say("  Please type 1 or 2.", "yellow")
 
 
-def pause() -> None:
+def pause(prompt: str = "Press Enter to go back to the menu...") -> None:
     console.print()
-    ask("Press Enter to go back to the menu...")
+    ask(prompt)
 
 
 # --- progress while scanning ---------------------------------------------------
@@ -119,7 +124,7 @@ def summary(scan: dict, diff: dict | None) -> None:
     disk = scan["disk"]
     pct = disk["used"] / disk["total"] if disk["total"] else 0
     console.print()
-    say("  Done. Nothing was deleted.", "bold green")
+    say("  Scan finished. Nothing was deleted.", "bold green")
     console.print()
     say(f"  Disk:  {human(disk['used'])} used of {human(disk['total'])} ({pct:.0%} full)   ·   "
         f"{human(disk['free'])} free")
@@ -145,3 +150,138 @@ def report_opened(path: str) -> None:
     console.print()
     say("  The full report (in Arabic) is open in your browser.", "bold")
     say(f"  Saved at: {path}", "grey62")
+
+
+# --- cleanups and history -------------------------------------------------------
+
+STATE_TEXT = {
+    "in-trash": ("In the Trash - can be put back", "green"),
+    "partly-in-trash": ("Partly in the Trash - the rest can be put back", "green"),
+    "trash-unknown": ("Moved to the Trash (put it back from the Trash yourself)", "green"),
+    "gone": ("Trash emptied - gone for good", "grey62"),
+    "restored": ("Put back", "cyan"),
+    "deleted": ("Deleted forever", "grey62"),
+    "command": ("Cleaned with a command", "grey62"),
+    "practice": ("Practice run - nothing deleted", "cyan"),
+    "failed": ("Not deleted", "red"),
+    "skipped": ("Skipped", "yellow"),
+}
+
+REASON_TEXT = {
+    "gone": "it was already gone",
+    "no-password": "the Mac password was not given",
+}
+
+
+def when(iso: str) -> str:
+    d = datetime.fromisoformat(iso)
+    return f"{d:%a %d %b %Y}, {d.hour % 12 or 12}:{d.minute:02d} {'AM' if d.hour < 12 else 'PM'}"
+
+
+def state_text(a: dict) -> Text:
+    label, style = STATE_TEXT[cleaner.action_state(a)]
+    text = Text(label, style=style)
+    detail = REASON_TEXT.get(a["reason"]) or a["error"]
+    if a["status"] == "partial":
+        failed = sum(1 for m in a["moves"] if m["status"] == "failed")
+        detail = f"{failed} part(s) could not be deleted" + (f": {a['error']}" if a["error"] else "")
+    if detail and a["status"] in ("failed", "skipped", "partial"):
+        text.append(f" ({detail.splitlines()[0]})", style="grey62")
+    return text
+
+
+def action_title(a: dict) -> str:
+    return a["title_en"] or tilde(a["path"])
+
+
+def actions_table(actions: list[dict], with_date: bool = False) -> Table:
+    table = Table(box=None, show_header=False, padding=(0, 1), pad_edge=False)
+    table.add_column(style="bold cyan", justify="right", no_wrap=True)
+    if with_date:
+        table.add_column(style="grey62", no_wrap=True)
+    table.add_column(justify="right", no_wrap=True)
+    table.add_column(ratio=1)
+    table.add_column(ratio=1)
+    for a in actions:
+        row = [f"{a['id']}"]
+        if with_date:
+            row.append(when(a["started"]))
+        size = cleaner.action_size(a) or a["size"]
+        row += [human(size) if size else "", action_title(a), state_text(a)]
+        table.add_row(*row)
+    return table
+
+
+def cleanup_heading(c: dict) -> Text:
+    line = Text(f"  Cleanup #{c['id']}   ", style="bold") + Text(when(c["started"]), style="grey62")
+    if c["practice"]:
+        line.append("   (practice run)", style="cyan")
+    if not c["finished"]:
+        line.append("   (stopped before the end)", style="yellow")
+    elif c["free_before"] is not None and c["free_after"] is not None:
+        line.append(f"   Free space: {human(c['free_before'])} -> {human(c['free_after'])}", style="grey62")
+    return line
+
+
+def history(cleanups: list[dict]) -> None:
+    if not cleanups:
+        say("  No cleanups yet.", "yellow")
+        return
+    for c in cleanups:
+        console.print(cleanup_heading(c))
+        if c["actions"]:
+            console.print(Padding(actions_table(c["actions"]), (0, 0, 0, 4)))
+        else:
+            say("     Nothing was approved.", "grey62")
+        console.print()
+    say("  The number on the left is what you type to put an item back (menu 4).", "grey62")
+
+
+def found_actions(text: str, actions: list[dict]) -> None:
+    if not actions:
+        say(f'  Nothing whose name or place contains "{text}" was ever deleted by this tool.', "green")
+        return
+    say(f'  Items whose name or place contains "{text}":', "bold")
+    console.print(Padding(actions_table(actions, with_date=True), (0, 0, 0, 4)))
+
+
+def summary_lines(cleanup: dict) -> list[Text]:
+    """The end-of-cleanup summary, shared by the list screen and the plain terminal."""
+    t = cleaner.summarize(cleanup)
+    lines: list[Text] = []
+    if cleanup["practice"]:
+        lines.append(Text("Practice run finished. Nothing was deleted.", style="bold cyan"))
+        lines.append(Text(f"  Would have deleted:   {t['practice']} item(s) · {human(t['practice_size'])}"))
+    else:
+        lines.append(Text("Done.", style="bold green"))
+    if t["trashed"]:
+        lines.append(Text(f"  Moved to the Trash:   {t['trashed']} item(s) · {human(t['trashed_size'])}") +
+                     Text("   (you can put them back)", style="grey62"))
+    if t["permanent"]:
+        lines.append(Text(f"  Deleted forever:      {t['permanent']} item(s) · {human(t['permanent_size'])}"))
+    if t["commands"]:
+        lines.append(Text(f"  Cleaned by command:   {t['commands']} item(s)"))
+    if t["failed"]:
+        lines.append(Text(f"  Not fully deleted:    {t['failed']} item(s) (see the messages above)", style="red"))
+    if t["skipped"]:
+        lines.append(Text(f"  Skipped:              {t['skipped']} item(s)", style="yellow"))
+    before, after = cleanup.get("free_before"), cleanup.get("free_after")
+    if before is not None and after is not None and not cleanup["practice"]:
+        lines.append(Text(f"  Free space:           {human(before)} -> {human(after)}"))
+    if t["trashed"] and not t["emptied_trash"]:
+        lines.append(Text(f"  {human(t['trashed_size'])} is in the Trash now. That space comes back when the Trash "
+                          "is emptied.", style="yellow"))
+    lines.append(Text(f"  Saved as cleanup #{cleanup['id']}. History: menu 3. Put something back: menu 4.",
+                      style="grey62"))
+    return lines
+
+
+def cleanup_summary(cleanup: dict) -> None:
+    console.print()
+    for line in summary_lines(cleanup):
+        console.print(Text("  ") + line)
+
+
+def restorable_list(actions: list[dict]) -> None:
+    say("  Items you can put back from the Trash:", "bold")
+    console.print(Padding(actions_table(actions, with_date=True), (0, 0, 0, 4)))

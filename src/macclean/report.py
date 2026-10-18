@@ -1,20 +1,19 @@
-"""Arabic HTML report — the main, human-friendly view of a scan.
+"""Arabic HTML report: what a cleanup did, and the full explanation of every item of the scan.
 
 macOS Terminal cannot display Arabic reliably (letters get dropped or reordered), so all
-explanations live here, in a right-to-left page that opens in the browser.
+explanations live here, in a right-to-left page that opens in the browser after each cleanup.
 """
 
 from __future__ import annotations
 
-import subprocess
 from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from macclean import __version__
+from macclean import __version__, cleaner
 from macclean.rules import KEEP, LEVELS, MB, REVIEW, SAFE
 from macclean.store import APP_DIR
-from macclean.util import human, tilde
+from macclean.util import human, run, tilde
 
 REPORTS_DIR = APP_DIR / "reports"
 MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر",
@@ -39,6 +38,15 @@ def _size(n: int | None) -> str:
 
 def _ltr(text: str) -> str:
     return f'<code dir="ltr">{escape(text)}</code>'
+
+
+def _items(n: int) -> str:
+    """'n items' in natural Arabic."""
+    if n == 1:
+        return "عنصر واحد"
+    if n == 2:
+        return "عنصران"
+    return f"{n} عناصر" if 3 <= n <= 10 else f"{n} عنصراً"
 
 
 # --- sections -------------------------------------------------------------------
@@ -139,8 +147,10 @@ def _changes(diff: dict | None) -> str:
     return f'<section><h2>ما الذي كبر منذ آخر فحص؟</h2><ul class="changes">{"".join(rows)}</ul></section>'
 
 
-def _card(f: dict) -> str:
+def _card(f: dict, deleted: bool = False) -> str:
     tags = []
+    if deleted:
+        tags.append('<span class="tag done">حُذف في هذا التنظيف</span>')
     if f.get("app"):
         tags.append(f'<span class="tag protected">محمي: {escape(f["app"])}</span>')
     if f.get("note"):
@@ -176,17 +186,103 @@ def _card(f: dict) -> str:
 </article>"""
 
 
-def _level(scan: dict, level: str) -> str:
+def _level(scan: dict, level: str, deleted: set[str] = frozenset()) -> str:
     items = [f for f in scan["findings"] if f["level"] == level]
     if not items:
         return ""
     meta = LEVELS[level]
     total = f' <span class="total">المجموع حوالي {_size(scan["totals"][level])}</span>' if level != KEEP else ""
-    cards = "".join(_card(f) for f in items)
+    cards = "".join(_card(f, f["id"] in deleted) for f in items)
     body = f'<p class="muted">{escape(meta["hint"])}</p>{cards}'
     if level == KEEP:
         body = f'<details class="keep"><summary>اعرض {len(items)} عناصر</summary>{body}</details>'
     return f'<section id="{level}" class="level level-{level}"><h2>{meta["icon"]} {meta["title"]}{total}</h2>{body}</section>'
+
+
+STATES = {
+    "in-trash": ("في سلة المهملات، يمكن استرجاعه", "ok"),
+    "partly-in-trash": ("جزء منه في سلة المهملات، ويمكن استرجاعه", "ok"),
+    "trash-unknown": ("في سلة المهملات، استرجعه منها بنفسك", "ok"),
+    "gone": ("فُرّغت السلة، حُذف نهائياً", "muted"),
+    "restored": ("استُرجع إلى مكانه", "ok"),
+    "deleted": ("حُذف نهائياً", "muted"),
+    "command": ("نُظّف بأمر خاص", "muted"),
+    "practice": ("تجربة فقط، لم يُحذف", "muted"),
+    "failed": ("لم يُحذف", "bad"),
+    "skipped": ("تُخطّي", "warn"),
+}
+
+REASONS = {
+    "gone": "لم يعد موجوداً في مكانه، فلم يكن هناك ما يُحذف.",
+    "no-password": "يحتاج كلمة مرور المدير، ولم تُدخل.",
+    "refused": "رفضت الأداة حذفه حفاظاً على الأمان.",
+    "error": "ظهرت رسالة خطأ من النظام.",
+}
+
+
+def _action(a: dict) -> str:
+    state = cleaner.action_state(a)
+    label, tone = STATES[state]
+    size = cleaner.action_size(a) or a["size"]
+    lines = [f"<p>المكان: {_ltr(tilde(a['path']))}</p>"]
+    failed = [m for m in a["moves"] if m["status"] == "failed"]
+    if a["status"] == "partial":
+        lines.append(f"<p>حُذف جزء منه فقط: لم أستطع حذف {len(failed)} من أصل {len(a['moves'])}.</p>")
+    if a["status"] in ("failed", "skipped", "partial"):
+        error = a["error"] or next((m["error"] for m in a["moves"] if m["error"]), "")
+        reason = REASONS.get(a["reason"] or "", "")
+        if reason or error:
+            lines.append(f"<p>{escape(reason)}</p>" + (f'<pre class="cmd" dir="ltr">{escape(error)}</pre>' if error else ""))
+    if cleaner.can_restore(a):
+        command = f"macclean restore {a['id']}"
+        lines.append(f"<p>لاسترجاعه اكتب في الترمينال: {_ltr(command)} أو اختر 4 من القائمة.</p>")
+    return f"""
+<article class="card">
+  <div class="card-size">{_size(size) if size else ""}<small class="muted">رقم {a['id']}</small></div>
+  <div class="card-body">
+    <h4>{escape(a['title'] or a['title_en'] or tilde(a['path']))} <span class="tag {tone}">{label}</span></h4>
+    {''.join(lines)}
+  </div>
+</article>"""
+
+
+def _cleanup(c: dict) -> str:
+    t = cleaner.summarize(c)
+    tiles = []
+    if c["practice"]:
+        tiles.append(f'<div class="tile"><span>كان سيُحذف</span>{_size(t["practice_size"])}'
+                     f'<small>{_items(t["practice"])}</small></div>')
+    if t["trashed"]:
+        tiles.append(f'<div class="tile level-safe"><span>نُقل إلى سلة المهملات</span>{_size(t["trashed_size"])}'
+                     f'<small>{_items(t["trashed"])}، يمكن استرجاعها</small></div>')
+    if t["permanent"]:
+        tiles.append(f'<div class="tile level-keep"><span>حُذف نهائياً</span>{_size(t["permanent_size"])}'
+                     f'<small>{_items(t["permanent"])}</small></div>')
+    if t["commands"]:
+        tiles.append(f'<div class="tile"><span>نُظّف بأمر خاص</span><span class="num">{t["commands"]}</span>'
+                     f'<small>{_items(t["commands"])}</small></div>')
+    if c["free_before"] is not None and c["free_after"] is not None and not c["practice"]:
+        tiles.append(f'<div class="tile"><span>المساحة المتاحة</span>{_size(c["free_after"])}'
+                     f'<small>كانت <span dir="ltr">{escape(human(c["free_before"]))}</span> قبل التنظيف</small></div>')
+    notes = []
+    if t["failed"]:
+        notes.append(f'<div class="callout warn">لم أستطع حذف {_items(t["failed"])} بالكامل. السبب مكتوب تحت كل عنصر.</div>')
+    if t["trashed"] and not t["emptied_trash"]:
+        notes.append('<div class="callout">الملفات في سلة المهملات ما زالت تشغل مساحة على القرص حتى تُفرّغ السلة. '
+                     'وإلى أن تفرّغها يمكنك استرجاع أي عنصر منها: اختر 4 من قائمة الأداة، أو اكتب في الترمينال '
+                     f'{_ltr("macclean restore")} ثم رقم العنصر.</div>')
+    cards = "".join(_action(a) for a in c["actions"]) or '<p class="muted">لم توافق على حذف أي عنصر.</p>'
+    when = arabic_date(c["started"])
+    return f"""
+<section id="cleanup">
+  <h2>ما تم إنجازه</h2>
+  <p class="muted">التنظيف رقم {c['id']} · {escape(when)} · كل عنصر حُذف بموافقتك عليه وحده</p>
+  <div class="tiles">{"".join(tiles)}</div>
+  {"".join(notes)}
+  <h3>العناصر</h3>
+  {cards}
+  <p class="muted">هذا السجل محفوظ على جهازك. لمراجعته لاحقاً اختر 3 من قائمة الأداة.</p>
+</section>"""
 
 
 def _notes(scan: dict) -> str:
@@ -267,6 +363,9 @@ a.tile:hover{border-color:var(--accent)}
 .tag{display:inline-block;font-size:12px;font-weight:600;border-radius:999px;padding:1px 9px;margin-inline-start:6px;
 background:var(--bg);border:1px solid var(--line);color:var(--muted);vertical-align:middle}
 .tag.protected{color:#7c3aed;border-color:#c4b5fd}
+.tag.done,.tag.ok{color:var(--safe);border-color:var(--safe)}.tag.bad{color:var(--keep);border-color:var(--keep)}
+.tag.warn{color:var(--review);border-color:var(--review)}
+.card-size small{display:block}
 details summary{cursor:pointer;color:var(--accent);font-size:14px;margin-top:6px}
 details[open] summary{margin-bottom:6px}
 details.keep>summary{font-size:15px}
@@ -279,39 +378,49 @@ footer{color:var(--muted);font-size:13px;text-align:center;margin-top:24px}
 """
 
 
-def render_html(scan: dict, diff: dict | None = None) -> str:
+def render_html(scan: dict, diff: dict | None = None, cleanup: dict | None = None) -> str:
     banner = ""
     if not scan["access"]["full_disk"]:
         banner = ('<div class="banner">⚠ النتائج ناقصة لأن صلاحية «الوصول الكامل إلى القرص» غير مفعّلة. '
                   '<a href="#notes">اعرف كيف تفعّلها</a></div>')
+    deleted = set()
+    if cleanup:
+        deleted = {a["finding_id"] for a in cleanup["actions"] if a["status"] in ("done", "partial")}
     body = "".join([
+        _cleanup(cleanup) if cleanup else "",
         _disk(scan, diff),
         _summary(scan),
         _breakdown(scan),
         _changes(diff),
-        _level(scan, SAFE),
-        _level(scan, REVIEW),
-        _level(scan, KEEP),
+        _level(scan, SAFE, deleted),
+        _level(scan, REVIEW, deleted),
+        _level(scan, KEEP, deleted),
         _notes(scan),
     ])
+    title = "تقرير مساحة القرص"
+    badge = "✓ فحص للقراءة فقط. لم يُحذف أي شيء."
+    if cleanup:
+        title = "تقرير التنظيف"
+        badge = ("✓ تجربة فقط. لم يُحذف أي شيء." if cleanup["practice"]
+                 else "✓ لم يُحذف إلا ما وافقت عليه، عنصراً عنصراً.")
     return f"""<!doctype html>
 <html lang="ar" dir="rtl">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>تقرير مساحة القرص</title>
+<title>{title}</title>
 <style>{CSS}</style>
 </head>
 <body>
 <main>
   <header>
-    <h1>تقرير مساحة القرص</h1>
+    <h1>{title}</h1>
     <p class="muted">فحص {escape(arabic_date(scan['created']))} · استغرق {arabic_duration(scan['duration'])}</p>
-    <span class="badge">✓ فحص للقراءة فقط. لم يُحذف أي شيء.</span>
+    <span class="badge">{badge}</span>
     {banner}
   </header>
   {body}
-  <footer>macclean {escape(scan.get('version', __version__))} · النتائج محفوظة في {_ltr('~/Library/Application Support/macclean')}</footer>
+  <footer>macclean {escape(scan.get('version', __version__))} · السجل محفوظ في {_ltr('~/Library/Application Support/macclean')}</footer>
 </main>
 </body>
 </html>"""
@@ -325,5 +434,18 @@ def write_report(scan: dict, diff: dict | None = None) -> Path:
     return path
 
 
+def write_cleanup_report(scan: dict, cleanup: dict, diff: dict | None = None) -> Path:
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.fromisoformat(cleanup["started"]).strftime("%Y-%m-%d_%H-%M-%S")
+    path = REPORTS_DIR / f"cleanup-{cleanup['id']}-{stamp}.html"
+    path.write_text(render_html(scan, diff, cleanup), encoding="utf-8")
+    return path
+
+
+def latest_report() -> Path | None:
+    reports = sorted(REPORTS_DIR.glob("*.html"), key=lambda p: p.stat().st_mtime) if REPORTS_DIR.is_dir() else []
+    return reports[-1] if reports else None
+
+
 def open_report(path: Path) -> None:
-    subprocess.run(["open", str(path)], check=False)
+    run(["open", str(path)], timeout=30)
