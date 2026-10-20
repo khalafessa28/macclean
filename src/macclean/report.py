@@ -6,15 +6,16 @@ explanations live here, in a right-to-left page that opens in the browser.
 
 from __future__ import annotations
 
+import re
 import subprocess
 from datetime import datetime
 from html import escape
 from pathlib import Path
 
 from macclean import __version__
-from macclean.rules import KEEP, LEVELS, MB, REVIEW, SAFE
+from macclean.rules import GB, KEEP, LEVELS, LOGIN_ITEMS_TIP, MB, PROC_LEVELS, REVIEW, SAFE
 from macclean.store import APP_DIR
-from macclean.util import human, tilde
+from macclean.util import human, human_memory, tilde
 
 REPORTS_DIR = APP_DIR / "reports"
 MONTHS = ["يناير", "فبراير", "مارس", "أبريل", "مايو", "يونيو", "يوليو", "أغسطس", "سبتمبر", "أكتوبر",
@@ -35,6 +36,10 @@ def arabic_duration(seconds: int) -> str:
 
 def _size(n: int | None) -> str:
     return f'<span class="num" dir="ltr">{escape(human(n))}</span>'
+
+
+def _mem(n: int) -> str:
+    return f'<span class="num" dir="ltr">{escape(human_memory(n))}</span>'
 
 
 def _ltr(text: str) -> str:
@@ -275,8 +280,38 @@ pre.cmd{padding:8px 10px;white-space:pre-wrap;user-select:all;-webkit-user-selec
 ul{margin:6px 0;padding-inline-start:22px}
 .changes li{margin:4px 0}
 footer{color:var(--muted);font-size:13px;text-align:center;margin-top:24px}
+.facts{border-collapse:collapse;width:100%}
+.facts th,.facts td{text-align:start;vertical-align:top;padding:6px 0;border-top:1px solid var(--line)}
+.facts th{width:30%;color:var(--muted);font-weight:600;padding-inline-end:12px}
+.prog-num{display:inline-block;min-width:28px;text-align:center;border-radius:8px;background:var(--accent);color:#fff;
+font-weight:700;padding:0 6px;margin-inline-end:6px}
+.card-size small{display:block;color:var(--muted)}
+.answer p{margin:8px 0}
+.tip{background:var(--bg);border-radius:8px;padding:6px 10px;margin-top:6px}
 @media (max-width:600px){.card{grid-template-columns:1fr;gap:4px}.bar-row{grid-template-columns:1fr 70px}.bar{grid-column:1/-1;order:3}}
 """
+
+
+def _page(title: str, header: str, body: str, version: str = __version__) -> str:
+    return f"""<!doctype html>
+<html lang="ar" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{escape(title)}</title>
+<style>{CSS}</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>{escape(title)}</h1>
+    {header}
+  </header>
+  {body}
+  <footer>macclean {escape(version)} · النتائج محفوظة في {_ltr('~/Library/Application Support/macclean')}</footer>
+</main>
+</body>
+</html>"""
 
 
 def render_html(scan: dict, diff: dict | None = None) -> str:
@@ -294,27 +329,10 @@ def render_html(scan: dict, diff: dict | None = None) -> str:
         _level(scan, KEEP),
         _notes(scan),
     ])
-    return f"""<!doctype html>
-<html lang="ar" dir="rtl">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>تقرير مساحة القرص</title>
-<style>{CSS}</style>
-</head>
-<body>
-<main>
-  <header>
-    <h1>تقرير مساحة القرص</h1>
-    <p class="muted">فحص {escape(arabic_date(scan['created']))} · استغرق {arabic_duration(scan['duration'])}</p>
+    header = f"""<p class="muted">فحص {escape(arabic_date(scan['created']))} · استغرق {arabic_duration(scan['duration'])}</p>
     <span class="badge">✓ فحص للقراءة فقط. لم يُحذف أي شيء.</span>
-    {banner}
-  </header>
-  {body}
-  <footer>macclean {escape(scan.get('version', __version__))} · النتائج محفوظة في {_ltr('~/Library/Application Support/macclean')}</footer>
-</main>
-</body>
-</html>"""
+    {banner}"""
+    return _page("تقرير مساحة القرص", header, body, scan.get("version", __version__))
 
 
 def write_report(scan: dict, diff: dict | None = None) -> Path:
@@ -327,3 +345,270 @@ def write_report(scan: dict, diff: dict | None = None) -> Path:
 
 def open_report(path: Path) -> None:
     subprocess.run(["open", str(path)], check=False)
+
+
+# --- memory and CPU page --------------------------------------------------------------
+
+def _count(n: int, one: str, two: str, few: str, many: str) -> str:
+    """Arabic counted noun: 1 يوم، 2 يومان، 3-10 أيام، 11+ يوماً."""
+    if n == 1:
+        return one
+    if n == 2:
+        return two
+    return f"{n} {few}" if 3 <= n % 100 <= 10 else f"{n} {many}"
+
+
+def arabic_age(seconds: int) -> str:
+    if seconds >= 86400:
+        return _count(seconds // 86400, "يوم واحد", "يومان", "أيام", "يوماً")
+    if seconds >= 3600:
+        return _count(seconds // 3600, "ساعة واحدة", "ساعتان", "ساعات", "ساعة")
+    return _count(max(seconds // 60, 1), "دقيقة واحدة", "دقيقتان", "دقائق", "دقيقة")
+
+
+MEMORY_STATUS = {
+    "ok": "الذاكرة بحالة جيدة. لا تقلق إن رأيتها شبه ممتلئة: macOS يستخدم الذاكرة الفارغة ليسرّع الجهاز، "
+          "ويحرّرها فوراً عندما يحتاجها برنامج.",
+    "warn": "الذاكرة تحت ضغط. يضغط النظام البيانات ويستعين بالقرص كذاكرة إضافية، فيصبح الجهاز أبطأ. "
+            "أغلق تطبيقات لا تحتاجها من القائمة بالأسفل.",
+    "bad": "الذاكرة تحت ضغط شديد، والجهاز غالباً بطيء الآن. أغلق أكبر التطبيقات استهلاكاً، أو احفظ عملك وأعد تشغيل الجهاز.",
+}
+CPU_STATUS = {
+    "ok": "المعالج مرتاح.",
+    "warn": "المعالج مشغول. انظر في القائمة بالأسفل أي البرامج تستهلكه.",
+    "bad": "المعالج مشغول جداً، وقد تسمع صوت المروحة ويسخن الجهاز. انظر في القائمة بالأسفل أي البرامج تستهلكه.",
+}
+KIND_AR = {"app": "تطبيق فتحته", "background": "برنامج يعمل في الخلفية", "system": "جزء من نظام macOS",
+           "other": "يعمل لحساب النظام أو مستخدم آخر", "self": "النافذة التي تشغّل هذه الأداة"}
+
+
+def _memory(m: dict) -> str:
+    pct = m["used"] / m["total"] if m["total"] else 0
+    swap = ""
+    if m["swap_used"] >= GB:
+        swap = (f'<p class="callout">يستخدم الجهاز {_mem(m["swap_used"])} من القرص كذاكرة إضافية (swap). '
+                "القرص أبطأ بكثير من الذاكرة الحقيقية، لذلك يبطؤ الجهاز عندما يكثر استخدامه.</p>")
+    return f"""
+<section>
+  <h2>الذاكرة (RAM)</h2>
+  <div class="gauge {m['status']}"><div style="width:{pct * 100:.1f}%"></div></div>
+  <p class="gauge-label">مستخدم {_mem(m['used'])} من {_mem(m['total'])}</p>
+  <p><strong>{escape(MEMORY_STATUS[m['status']])}</strong></p>
+  <div class="tiles">
+    <div class="tile"><span>ذاكرة التطبيقات</span>{_mem(m['app'])}</div>
+    <div class="tile"><span>محجوزة للنظام</span>{_mem(m['wired'])}</div>
+    <div class="tile"><span>مضغوطة</span>{_mem(m['compressed'])}</div>
+    <div class="tile"><span>ملفات مؤقتة تُحرَّر عند الحاجة</span>{_mem(m['cached'])}</div>
+  </div>
+  {swap}
+</section>"""
+
+
+def _cpu(c: dict, uptime: int | None) -> str:
+    busy = c["busy"]
+    gauge = ""
+    if busy is not None:
+        gauge = (f'<div class="gauge {c["status"]}"><div style="width:{min(busy, 100):.1f}%"></div></div>'
+                 f'<p class="gauge-label">مشغول الآن بنسبة <strong class="num" dir="ltr">{busy:.0f}%</strong></p>')
+    load = ""
+    if c["load"]:
+        load = (f'<div class="tile"><span>متوسط الحمل آخر دقيقة</span><span class="num" dir="ltr">{c["load"][0]:.1f}</span>'
+                f'<small>أقل من {c["cores"]} يعني أن المعالج يلحق بالعمل</small></div>')
+    restart = ""
+    if uptime is not None:
+        when = "اليوم" if uptime == 0 else f"قبل {arabic_age(uptime * 86400)}"
+        restart = f"<p>آخر إعادة تشغيل للجهاز: {when}."
+        if uptime >= 14:
+            restart += " إعادة التشغيل كل أسبوعين تقريباً تحرّر الذاكرة وتنهي برامج عالقة."
+        restart += "</p>"
+    model = f' <span class="muted" dir="ltr">({escape(c["model"])})</span>' if c["model"] else ""
+    return f"""
+<section>
+  <h2>المعالج (CPU){model}</h2>
+  {gauge}
+  <p><strong>{escape(CPU_STATUS[c['status']])}</strong></p>
+  <div class="tiles">
+    <div class="tile"><span>عدد الأنوية</span><span class="num">{c['cores']}</span></div>
+    {load}
+  </div>
+  <p class="muted">نسبة المعالج لكل برنامج: 100% تعني نواة واحدة مشغولة بالكامل، وفي جهازك {c['cores']} نواة،
+  لذلك قد ترى أرقاماً أكبر من 100%.</p>
+  {restart}
+</section>"""
+
+
+def _program(g: dict) -> str:
+    meta = PROC_LEVELS[g["level"]]
+    tags = [f'<span class="tag">{meta["icon"]} {escape(meta["title"])}</span>']
+    if g["app"]:
+        tags.append(f'<span class="tag protected">محمي: {escape(g["app"])}</span>')
+    title = escape(g["title"])
+    if g["name"] not in g["title"]:
+        title += f' <span class="muted" dir="ltr">({escape(g["name"])})</span>'
+    notes = "".join(f"<p class=\"muted\">{escape(n)}</p>" for n in g["notes"])
+    tip = f'<p class="tip">💡 {escape(g["tip"])}</p>' if g["tip"] else ""
+    if g["action"] == "quit":
+        how = "اكتب رقمه في الترمينال لإغلاقه بنفس طريقة Cmd+Q."
+    elif g["action"] == "stop":
+        how = "اكتب رقمه في الترمينال لإيقافه. يُطلب منه التوقف بهدوء أولاً، ولا يُفرض الإيقاف إلا بموافقتك."
+    else:
+        how = "لا يُعرض للإغلاق من هذه الأداة."
+    label = "لماذا لا تغلقه" if g["level"] == KEEP else "عند الإغلاق"
+    details = f'<p>المكان: {_ltr(tilde(g["path"]))}</p><p>النوع: {KIND_AR[g["kind"]]}</p>'
+    if g["age"]:
+        details += f"<p>يعمل منذ {arabic_age(g['age'])}</p>"
+    return f"""
+<article class="card">
+  <div class="card-size">{_mem(g['mem'])}<small>ذاكرة</small><span class="num" dir="ltr">{g['cpu']:.0f}%</span><small>معالج</small></div>
+  <div class="card-body">
+    <h4><span class="prog-num">{g['number']}</span>{title} {''.join(tags)}</h4>
+    <p>{escape(g['why'])}</p>
+    {notes}
+    <p class="effect"><strong>{label}:</strong> {escape(g['effect'])}</p>
+    {tip}
+    <p class="muted">{how}</p>
+    <details><summary>تفاصيل للمتقدمين</summary>{details}</details>
+  </div>
+</article>"""
+
+
+def _how_to_close() -> str:
+    steps = [
+        "احفظ عملك، ثم أغلق التطبيق بالضغط على Cmd+Q، أو من قائمته اختر «إنهاء».",
+        "إذا لم يستجب: اضغط Option+Cmd+Esc واختر التطبيق ثم «فرض الإنهاء». ستضيع الأعمال غير المحفوظة.",
+        "البرامج التي ليس لها نافذة: اكتب رقمها في الترمينال في هذه الأداة. يُطلب منها التوقف بهدوء أولاً، "
+        "ولا يُفرض الإيقاف إلا بعد سؤالك.",
+        LOGIN_ITEMS_TIP,
+        "لا تغلق برامج النظام 🔴: معظمها يعود للعمل وحده خلال ثوانٍ، وإغلاق بعضها يجمّد الجهاز.",
+    ]
+    items = "".join(f"<li>{escape(x)}</li>" for x in steps)
+    return (f'<section><h2>كيف تتخلص من برنامج بطريقة آمنة؟</h2><ol>{items}</ol>'
+            f'<p class="muted">كل عملية إغلاق تقوم بها الأداة تُسجَّل في {_ltr("~/Library/Logs/macclean/actions.log")}</p>'
+            "</section>")
+
+
+def render_processes_html(snap: dict) -> str:
+    cards = "".join(_program(g) for g in snap["top"])
+    body = "".join([
+        _memory(snap["memory"]),
+        _cpu(snap["cpu"], snap["uptime_days"]),
+        f"""<section><h2>أكثر البرامج استهلاكاً</h2>
+<p class="muted">الرقم بجانب كل برنامج هو نفس الرقم في نافذة الترمينال: اكتبه هناك لإغلاق البرنامج، أو اكتب حرف
+<code dir="ltr">a</code> ثم الرقم (مثل <code dir="ltr">a3</code>) لتسأل المساعد الذكي عنه. البرامج التي تتكون من عدة
+عمليات (مثل المتصفح وتبويباته) معروضة كبرنامج واحد.</p>{cards}</section>""",
+        _how_to_close(),
+    ])
+    header = (f'<p class="muted">لقطة {escape(arabic_date(snap["created"]))} · {snap["process_count"]} عملية تعمل الآن</p>'
+              '<span class="badge">✓ عرض فقط. لم يُغلق أي برنامج.</span>')
+    return _page("الذاكرة والمعالج", header, body)
+
+
+def write_processes_report(snap: dict) -> Path:
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    stamp = datetime.fromisoformat(snap["created"]).strftime("%Y-%m-%d_%H-%M-%S")
+    path = REPORTS_DIR / f"memory-cpu-{stamp}.html"
+    path.write_text(render_processes_html(snap), encoding="utf-8")
+    return path
+
+
+# --- assistant answer page -------------------------------------------------------------
+
+FILE_KIND_AR = {"file": "ملف", "folder": "مجلد", "app": "تطبيق", "link": "اختصار يشير إلى مكان آخر"}
+
+
+def arabic_day(iso: str) -> str:
+    d = datetime.fromisoformat(iso)
+    return f"{d.day} {MONTHS[d.month - 1]} {d.year}"
+
+
+def _fact_rows(facts: dict) -> list[tuple[str, str]]:
+    rows = []
+    if facts["subject"] == "program":
+        rows.append(("البرنامج", escape(facts["name"]) + (f" ({facts['processes']} عملية)" if facts["processes"] > 1 else "")))
+        rows.append(("المكان", _ltr(tilde(facts["path"]))))
+        rows.append(("النوع", KIND_AR.get(facts["group_kind"], "")))
+        rows.append(("الذاكرة", _mem(facts["memory"])))
+        rows.append(("المعالج", f'<span class="num" dir="ltr">{facts["cpu"]:.0f}%</span> من نواة واحدة'))
+        if facts.get("running_for"):
+            rows.append(("يعمل منذ", arabic_age(facts["running_for"])))
+    else:
+        rows.append(("المكان", _ltr(tilde(facts["path"]))))
+        kind = FILE_KIND_AR[facts["kind"]]
+        if facts.get("items") is not None and facts["kind"] == "folder":
+            kind += f"، يحتوي {facts['items']} عنصراً"
+        if facts.get("hidden"):
+            kind += " (مخفي)"
+        rows.append(("النوع", escape(kind)))
+        if facts.get("type") or facts.get("spotlight_kind"):
+            rows.append(("نوع المحتوى", _ltr(facts.get("type") or facts["spotlight_kind"])))
+        if facts.get("size") is not None:
+            rows.append(("الحجم", _size(facts["size"]) + (" (قد يكون أكبر)" if facts.get("partial") else "")))
+        if facts.get("largest"):
+            rows.append(("أكبر ما بداخله", "، ".join(f"{_ltr(n)} {_size(sz)}" for n, sz in facts["largest"])))
+        for key, label in (("created", "تاريخ الإنشاء"), ("modified", "آخر تعديل"), ("last_opened", "آخر فتح")):
+            if facts.get(key):
+                rows.append((label, escape(arabic_day(facts[key]))))
+        if facts.get("downloaded_from"):
+            rows.append(("نُزّل من", _ltr(facts["downloaded_from"])))
+        if facts.get("belongs_to"):
+            installed = facts.get("belongs_installed")
+            note = "" if installed is None or facts["belongs_to"] == "macOS" else (
+                " (مثبت على جهازك)" if installed else " (غير مثبت، غالباً بقايا)")
+            rows.append(("تابع لـ", escape(facts["belongs_to"] + note)))
+        if facts.get("in_use_by"):
+            rows.append(("يستخدمه الآن", escape("، ".join(facts["in_use_by"]))))
+    if facts.get("protected"):
+        rows.append(("تطبيق محمي", escape(facts["protected"])))
+    return rows
+
+
+def _paragraphs(text: str) -> str:
+    """Plain text from the assistant: lines starting with "- " become a list, the rest paragraphs."""
+    html, items = [], []
+    for line in text.splitlines() + [""]:
+        line = line.strip()
+        bullet = re.match(r"^[-•*]\s+(.*)", line)
+        if bullet:
+            items.append(f"<li>{escape(bullet.group(1))}</li>")
+            continue
+        if items:
+            html.append(f"<ul>{''.join(items)}</ul>")
+            items = []
+        if line:
+            html.append(f"<p>{escape(line)}</p>")
+    return "".join(html)
+
+
+def render_answer_html(facts: dict, answer: str | None, source: str | None, created: str) -> str:
+    rows = "".join(f"<tr><th>{escape(k)}</th><td>{v}</td></tr>" for k, v in _fact_rows(facts))
+    body = [f'<section><h2>معلومات</h2><table class="facts">{rows}</table></section>']
+    known = facts.get("known")
+    if known:
+        levels = PROC_LEVELS if facts["subject"] == "program" else LEVELS
+        meta = levels[known["level"]]
+        label = "عند الإغلاق" if facts["subject"] == "program" else "عند الحذف"
+        tip = f'<p class="tip">💡 {escape(known["tip"])}</p>' if known.get("tip") else ""
+        body.append(f"""<section><h2>ما تعرفه الأداة عنه</h2>
+<h4>{escape(known['title'])} <span class="tag">{meta['icon']} {escape(meta['title'])}</span></h4>
+<p>{escape(known['why'])}</p><p class="effect"><strong>{label}:</strong> {escape(known['effect'])}</p>{tip}</section>""")
+    if answer:
+        body.append(f'<section class="answer"><h2>شرح المساعد الذكي</h2>{_paragraphs(answer)}'
+                    f'<p class="muted">الإجابة من {escape(source or "Claude")}. قد يخطئ المساعد أحياناً، فتأكد قبل حذف أي شيء مهم.</p></section>')
+    else:
+        body.append("""<section><h2>المساعد الذكي غير مفعّل</h2>
+<p>لتحصل على شرح كامل، فعّل المساعد بإحدى طريقتين:</p>
+<ol><li>ثبّت تطبيق Claude Code وسجّل الدخول فيه مرة واحدة (يستخدم اشتراكك في Claude).</li>
+<li>أو أضف مفتاح Claude API باسم <code dir="ltr">ANTHROPIC_API_KEY</code>.</li></ol>
+<p class="muted">التفاصيل في ملف README.</p></section>""")
+    header = (f'<p class="muted">{escape(arabic_date(created))}</p>'
+              '<span class="badge">✓ المساعد يرى الاسم والمكان والحجم والتواريخ فقط، ولا يقرأ محتوى أي ملف.</span>')
+    return _page(f"ما هذا؟ {facts['name']}", header, "".join(body))
+
+
+def write_answer_page(facts: dict, answer: str | None, source: str | None) -> Path:
+    REPORTS_DIR.mkdir(parents=True, exist_ok=True)
+    created = datetime.now().astimezone().isoformat(timespec="seconds")
+    stamp = datetime.fromisoformat(created).strftime("%Y-%m-%d_%H-%M-%S")
+    path = REPORTS_DIR / f"explain-{stamp}.html"
+    path.write_text(render_answer_html(facts, answer, source, created), encoding="utf-8")
+    return path

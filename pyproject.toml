@@ -4,7 +4,10 @@ version = "0.1.0"
 description = "macOS disk space auditor: scans your Mac and explains, in plain Arabic, what can be cleaned."
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["rich>=13.7"]
+dependencies = [
+    "anthropic>=1.15",
+    "rich>=13.7",
+]
 
 [project.scripts]
 macclean = "macclean.cli:main"
