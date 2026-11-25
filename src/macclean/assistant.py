@@ -9,16 +9,19 @@ and this tool's own knowledge are still shown.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 import plistlib
 import re
+import shlex
 import shutil
+import time
 from datetime import datetime
 from pathlib import Path
 from urllib.parse import urlparse
 
-from macclean import rules, system
+from macclean import keychain, rules, system
 from macclean.rules import KEEP, REVIEW, SAFE
 from macclean.scanner import protected_app
 from macclean.store import APP_DIR
@@ -37,6 +40,12 @@ You only get facts collected by a read-only tool: name, location, size, dates, t
 belongs to. You never see what is inside a file. Base your answer on these facts and on what you \
 know about macOS and common apps. When you are not sure, say so instead of guessing.
 
+Some questions are about the whole Mac; then the facts are its disk space, folder counts and the \
+last scan. Answer them from those facts. You can't open, move, close or delete anything yourself. \
+This tool's menu can: 1 scan and clean up, 2 clean up using the last scan, 4 put items back from the \
+Trash, 6 memory and CPU, 7 look at or open a file or folder (by typing its name). If the facts don't \
+answer the question, say so and say where to look.
+
 For a file or folder, explain what it is, which app or part of macOS uses it, and whether deleting \
 it is safe and what would happen. For a running program, explain what it does, why it may use \
 memory or CPU, what happens if it is closed, and the safest way to close it or stop it from \
@@ -52,6 +61,7 @@ No headings, tables, bold text or code blocks."""
 
 FIRST_QUESTION = {
     "file": "What is this, what is it used for, and is it safe to delete? What would happen if I deleted it?",
+    "mac": "What should I know about the space on this Mac, and what is the best thing to do next?",
     "program": ("What is this program, why might it use this much memory or CPU, and what happens if I close "
                 "it? What is the safest way to close it or stop it from starting again?"),
 }
@@ -63,6 +73,7 @@ ARABIC_REQUEST = ("Write the explanation from this conversation again in simple 
                   "such as سلة المهملات for the Trash.")
 
 LEVEL_EN = {SAFE: "Safe to delete", REVIEW: "Needs your decision", KEEP: "Do not touch"}
+SCAN_LEVEL_EN = {SAFE: "safe", REVIEW: "your decision", KEEP: "keep"}
 PROC_LEVEL_EN = {SAFE: "Can close", REVIEW: "Close with care", KEEP: "Don't close"}
 KIND_EN = {"app": "an app you opened", "background": "a background program", "system": "part of macOS",
            "other": "runs for macOS or another user", "simulator": "Xcode's iPhone simulator",
@@ -231,6 +242,122 @@ def program_facts(group: dict) -> dict:
                       "effect": group["effect"], "tip": group["tip"]}}
 
 
+# --- what was typed ------------------------------------------------------------------------
+
+def understand(text: str) -> tuple[str | None, str | None]:
+    """(path, question) from what was typed: a place, a question, or a place with a question about it."""
+    text = text.strip()
+    if not text:
+        return None, None
+    whole = clean_path(text)
+    if os.path.lexists(whole):
+        return whole, None
+    try:
+        words = shlex.split(text)
+    except ValueError:  # an apostrophe, like "what's in ~/Downloads"
+        words = text.split()
+    for i, word in enumerate(words):
+        if word.startswith(("/", "~")):
+            for candidate in (word, word.rstrip("?؟.,!،")):
+                path = os.path.abspath(os.path.expanduser(candidate))
+                if os.path.lexists(path):
+                    return path, " ".join(words[:i] + words[i + 1:]) or None
+    if text.startswith(("/", "~/", "'/", '"/')):
+        return whole, None  # a place that isn't there
+    return None, text
+
+
+# Words that are part of a question, not the name of something to look for.
+COMMON_WORDS = set("""
+a about all am an and any app apps are at be big biggest can close computer could cpu data delete deleted directory
+disk do does drive empty file files find folder folders for free from full get gigabytes go have help how i in inside
+is it item items large largest list locate look mac macbook make many me memory more most much my name need new of old
+on open or please program programs remove safe see should show size slow small some space storage take takes tell than
+that the them there these thing things this to trash up use used uses using want what what's whats when where where's
+which who why will with you your
+كم ما ماذا هل أين اين كيف لماذا متى من في على عن الى إلى هذا هذه ملف ملفات مجلد مجلدات المجلد المجلدات الملف الملفات
+افتح فتح احذف حذف جهاز الجهاز جهازي الكمبيوتر كمبيوتر ماك مساحة المساحة القرص عندي لدي يوجد اسم اكبر أكبر حجم
+""".split())
+
+
+def names_in(question: str) -> list[str]:
+    """Possible file or folder names in a question, longest first."""
+    names = [m for pair in re.findall(r'"([^"]+)"|«([^»]+)»', question) for m in pair if m]
+    words = [w.strip(".'") for w in re.findall(r"[^\s?؟!،,;:\"«»()]+", question)]
+    own = [bool(w) and w.lower() not in COMMON_WORDS for w in words]
+    run_of_words: list[str] = []
+    for i, word in enumerate([*words, ""]):
+        # "Mac" in "Mac Cleaning" is part of a name; "mac" in "on my mac" isn't.
+        part_of_name = word[:1].isupper() and i > 0 and any(own[max(i - 1, 0):i + 2])
+        if word and (own[i] or part_of_name):
+            run_of_words.append(word)
+            continue
+        if run_of_words:
+            names.append(" ".join(run_of_words))
+            if len(run_of_words) > 1:
+                names += run_of_words
+        run_of_words = []
+    return [n for n in dict.fromkeys(names) if len(n) >= 3][:6]
+
+
+def find_by_name(question: str, limit: int = 6) -> list[str]:
+    """Files and folders of yours named in the question, found by Spotlight on this Mac. Nothing is sent."""
+    found: dict[str, None] = {}
+    for name in names_in(question):
+        safe = re.sub(r'[\\"*]', "", name)
+        out = run(["mdfind", "-0", "-onlyin", HOME, f'kMDItemFSName == "{safe}"cd'], timeout=15).out
+        for path in filter(None, out.split("\0")):
+            inside = path[len(HOME) + 1:].split("/")
+            if inside[0] != "Library" and not any(p.startswith(".") or p == "node_modules" for p in inside):
+                found[path] = None
+    return sorted(found, key=lambda p: (p.count("/"), p.lower()))[:limit]
+
+
+# --- facts about the whole Mac ----------------------------------------------------------------
+
+MAIN_FOLDERS = ("Desktop", "Documents", "Downloads", "Pictures", "Movies", "Music")
+PACKAGES = (".app", ".photoslibrary", ".bundle", ".framework", ".xcodeproj", ".fcpbundle")
+
+
+def count_folders(seconds: float = 8) -> dict:
+    """How many folders and files are in the user's main folders (hidden ones and app internals left out)."""
+    deadline = time.monotonic() + seconds
+    result = {"folders": 0, "files": 0, "complete": True, "places": {}}
+    for name in MAIN_FOLDERS:
+        base = f"{HOME}/{name}"
+        direct = total = 0
+        for path, dirs, files in os.walk(base):
+            dirs[:] = [d for d in dirs if not d.startswith(".") and not d.endswith(PACKAGES)]
+            direct = direct if path != base else len(dirs)
+            total += len(dirs)
+            result["files"] += sum(1 for f in files if not f.startswith("."))
+            if time.monotonic() > deadline:
+                result["complete"] = False
+                break
+        if os.path.isdir(base):
+            result["places"][name] = [direct, total]
+        result["folders"] += total
+        if not result["complete"]:
+            break
+    return result
+
+
+def mac_facts(scan: dict | None) -> dict:
+    """Disk space, folder counts and the biggest results of the last scan. Read-only."""
+    facts: dict = {"subject": "mac", "name": "Mac", "path": "/", "counts": count_folders(), "known": None}
+    try:
+        disk = system.disk_overview()
+        facts["total"], facts["free"] = disk["total"], disk["free"]
+    except Exception:  # diskutil's output changed: answer without it
+        pass
+    if scan:
+        facts["scan_date"], facts["totals"] = scan["created"], scan["totals"]
+        biggest = sorted(scan["findings"], key=lambda f: -(f.get("size") or 0))[:10]
+        facts["biggest"] = [[f.get("title_en") or os.path.basename(f["path"]), f.get("size") or 0, f["level"]]
+                            for f in biggest]
+    return facts
+
+
 # --- facts as plain English lines --------------------------------------------------------
 
 def ago(iso: str | None) -> str | None:
@@ -261,6 +388,23 @@ def fact_lines(facts: dict) -> list[tuple[str, str]]:
     """Short English label/value pairs, shown in Terminal and sent to Claude."""
     lines = []
     known = facts.get("known")
+    if facts["subject"] == "mac":
+        if facts.get("total"):
+            full = 1 - facts["free"] / facts["total"]
+            lines.append(("Disk", f"{human(facts['free'])} free of {human(facts['total'])} ({full:.0%} full)"))
+        counts = facts["counts"]
+        least = "" if counts["complete"] else "at least "
+        lines.append(("Your folders", f"{least}{counts['folders']:,} folders and {counts['files']:,} files "
+                                      "(hidden and system folders not counted)"))
+        lines.append(("In each place", "; ".join(f"{name}: {direct:,} directly inside, {total:,} in all"
+                                                 for name, (direct, total) in counts["places"].items())))
+        if facts.get("scan_date"):
+            lines.append(("Last scan", ago(facts["scan_date"])))
+            lines.append(("Safe to delete", human(facts["totals"][SAFE])))
+            lines.append(("Needs your decision", human(facts["totals"][REVIEW])))
+            lines.append(("Biggest results", "; ".join(f"{name} ({human(size)}, {SCAN_LEVEL_EN[level]})"
+                                                       for name, size, level in facts["biggest"])))
+        return lines
     if facts["subject"] == "program":
         count = facts["processes"]
         lines.append(("Program", f"{facts['name']}" + (f" ({count} processes)" if count > 1 else "")))
@@ -325,7 +469,8 @@ def facts_message(facts: dict, question: str) -> str:
     if known:
         text += (f"\nThis tool's own note (in Arabic): {known['title']}. {known['why']} {known['effect']}"
                  + (f" {known['tip']}" if known.get("tip") else ""))
-    return (f"Facts my read-only tool collected about this {facts['subject']} (you cannot see inside it):\n\n"
+    about = "my Mac" if facts["subject"] == "mac" else f"this {facts['subject']} (you cannot see inside it)"
+    return (f"Facts my read-only tool collected about {about}:\n\n"
             f"{text}\n\nMy question: {question}")
 
 
@@ -339,7 +484,10 @@ class ApiChat:
     def __init__(self, client=None):
         import anthropic
 
-        self.client = client or anthropic.Anthropic()
+        if client is None:
+            key = keychain.get()
+            client = anthropic.Anthropic(api_key=key) if key else anthropic.Anthropic()
+        self.client = client
         self.messages: list[dict] = []
 
     def send(self, text: str) -> str:
@@ -359,10 +507,16 @@ class ApiChat:
             )
         except anthropic.AuthenticationError:
             self.messages.pop()
-            raise AssistantError("Claude did not accept the API key.")
+            raise AssistantError("Claude did not accept the API key. You can change or remove it in menu 9.")
         except anthropic.PermissionDeniedError:
             self.messages.pop()
             raise AssistantError("This API key is not allowed to use Claude.")
+        except anthropic.BadRequestError as e:
+            self.messages.pop()
+            if "credit" in str(e).lower():
+                raise AssistantError("This API key has no credit left. Add credit in the Claude Console, or remove "
+                                     "the key (menu 9) to use Claude Code instead.")
+            raise AssistantError("Claude couldn't read this question.")
         except anthropic.RateLimitError:
             self.messages.pop()
             raise AssistantError("Claude is busy right now. Try again in a minute.")
@@ -372,11 +526,24 @@ class ApiChat:
         except anthropic.APIConnectionError:
             self.messages.pop()
             raise AssistantError("Couldn't reach Claude. Check your internet connection.")
+        except anthropic.AnthropicError:
+            self.messages.pop()
+            raise AssistantError("The Claude API couldn't be used. Check the key in menu 9.")
         if response.stop_reason == "refusal":
             self.messages.pop()
             raise AssistantError("Claude declined to answer this question.")
         self.messages.append({"role": "assistant", "content": response.content})
         return "".join(b.text for b in response.content if b.type == "text").strip()
+
+
+_SIGNED_OUT = re.compile(r"authenticat|oauth|log(ged)? ?in\b|sign(ed)? ?in\b", re.IGNORECASE)
+
+
+def _claude_code_error(detail: str) -> AssistantError:
+    if _SIGNED_OUT.search(detail):
+        return AssistantError("Claude Code needs you to sign in again: type claude in Terminal, then /login. "
+                              "Or add your own Claude API key in menu 9.")
+    return AssistantError("Claude Code didn't answer" + (f": {detail[:200]}" if detail else "."))
 
 
 class ClaudeCodeChat:
@@ -410,9 +577,9 @@ class ClaudeCodeChat:
             data = json.loads(r.out)
         except ValueError:
             detail = (r.err or r.out).strip().splitlines()
-            raise AssistantError("Claude Code didn't answer" + (f": {detail[-1][:160]}" if detail else "."))
+            raise _claude_code_error(detail[-1] if detail else "")
         if data.get("is_error"):
-            raise AssistantError(f"Claude Code: {str(data.get('result', 'unknown error'))[:200]}")
+            raise _claude_code_error(str(data.get("result", "")))
         answer = str(data.get("result", "")).strip()
         self.history.append((text, answer))
         return answer
@@ -426,7 +593,36 @@ def find_claude_code() -> str | None:
 
 def has_api_credentials() -> bool:
     return bool(os.environ.get("ANTHROPIC_API_KEY") or os.environ.get("ANTHROPIC_AUTH_TOKEN")
-                or Path(HOME, ".config/anthropic").is_dir())
+                or Path(HOME, ".config/anthropic").is_dir() or keychain.exists())
+
+
+def api_library_installed() -> bool:
+    return importlib.util.find_spec("anthropic") is not None
+
+
+def install_command() -> str:
+    return f"uv tool install --reinstall --editable {shlex.quote(str(Path(__file__).resolve().parents[2]))}"
+
+
+def engine() -> str:
+    """Where answers come from right now, in a few words."""
+    if has_api_credentials() and api_library_installed():
+        return ApiChat.label
+    return ClaudeCodeChat.label if find_claude_code() else "off"
+
+
+def check_key() -> None:
+    """Ask Claude whether the saved key works. Costs nothing. Raises AssistantError when it doesn't."""
+    import anthropic
+
+    try:
+        anthropic.Anthropic(api_key=keychain.get()).models.retrieve(MODEL)
+    except (anthropic.AuthenticationError, anthropic.PermissionDeniedError):
+        raise AssistantError("Claude did not accept this key.")
+    except anthropic.APIConnectionError:
+        raise AssistantError("Couldn't reach Claude to check it. Check your internet connection.")
+    except anthropic.AnthropicError:
+        raise AssistantError("Claude couldn't check it right now.")
 
 
 def open_chat() -> ApiChat | ClaudeCodeChat | None:

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import argparse
+import getpass
+import os
 import re
 import signal
 import subprocess
@@ -10,7 +12,7 @@ import sys
 
 from rich.text import Text
 
-from macclean import __version__, actions, assistant, cleaner, monitor, report, store, system, ui, watch
+from macclean import __version__, actions, assistant, cleaner, keychain, monitor, report, store, system, ui, watch
 from macclean.rules import GB
 from macclean.scanner import Scanner
 from macclean.ui import console, say
@@ -324,7 +326,6 @@ def cmd_top(open_report: bool = True) -> int:
 # --- smart assistant -------------------------------------------------------------------
 
 def _arabic_page(convo: assistant.Conversation) -> None:
-    text = None
     try:
         with ui.waiting("Writing the Arabic version..."):
             if not convo.turns:
@@ -332,32 +333,37 @@ def _arabic_page(convo: assistant.Conversation) -> None:
             text = convo.arabic()
     except assistant.AssistantError as e:
         say(f"  {e}", "yellow")
+        return
     path = report.write_answer_page(convo.facts, text, convo.chat.label)
     report.open_report(path)
     say("  Opened in your browser.", "green")
 
 
-def explain(facts: dict) -> None:
-    """Show the facts, then let the user ask Claude about them."""
+def explain(facts: dict, question: str | None = None) -> None:
+    """Show the facts, then let the user ask Claude about them. Nothing is sent before the user says so."""
     console.print()
     ui.facts(assistant.fact_lines(facts))
     chat = assistant.open_chat()
     console.print()
     if chat is None:
-        say("  Smart answers are off: Claude Code isn't installed and no Claude API key is set.", "yellow")
-        say("  The README explains how to turn them on.", "grey62")
+        say("  Smart answers are off. To turn them on, choose 9 in the menu.", "yellow")
         if interactive() and ui.ask_yes_no("Open what this tool knows about it (in Arabic) in your browser?"):
             report.open_report(report.write_answer_page(facts, None, None))
         return
-    convo = assistant.Conversation(facts, chat)
     if not interactive():
         say("  To ask about it, run this in a Terminal window. Nothing was sent.", "grey62")
         return
-    say(f"  Answers come from {chat.label}. Only the facts above are sent, never what's inside.", "grey62")
-    question = ui.ask("  Type a question, or ? for a general explanation (just Enter = go back, nothing is sent):",
-                      digits=False)
-    if not question:
-        return
+    convo = assistant.Conversation(facts, chat)
+    if question:
+        if not ui.ask_yes_no(f"Send your question and only the facts above to {chat.label}?"):
+            say("  OK, nothing was sent.")
+            return
+    else:
+        say(f"  Answers come from {chat.label}. Only the facts above are sent, never what's inside.", "grey62")
+        say("  Type a question, or ? for a general explanation.", "bold")
+        question = ui.ask("  Just Enter = go back, nothing is sent:", digits=False)
+        if not question:
+            return
     while True:
         if question.lower() in ARABIC_WORDS:
             _arabic_page(convo)
@@ -369,29 +375,126 @@ def explain(facts: dict) -> None:
             except assistant.AssistantError as e:
                 say(f"  {e}", "yellow")
         console.print()
-        say("  Ask another question, or type ar to read the answers in Arabic in your browser.", "bold")
+        say("  Ask another question, or type ar to read the answers in Arabic.", "bold")
         question = ui.ask("  Just Enter = finish:", digits=False)
         if not question:
             return
 
 
-def cmd_ask(path: str | None = None) -> int:
-    ui.header("Ask about a file or folder. The assistant sees its name, place, size and dates - never what's inside.")
-    if not path:
-        if not interactive():
-            say("  Say which file or folder, like: macclean ask ~/Downloads", "yellow")
-            return 1
-        say("  Drag a file or folder into this window (or type where it is), then press Enter.")
-        path = ui.ask("  >", digits=False)
-        if not path:
+def open_in_finder(path: str) -> None:
+    """Show a folder, or a file inside its folder. Never starts an app or opens a file."""
+    plain_folder = os.path.isdir(path) and not os.path.splitext(path)[1]
+    subprocess.run(["open", path] if plain_folder else ["open", "-R", path], check=False)
+
+
+def pick_match(matches: list[str]) -> tuple[str, str] | None:
+    """Let the user choose one of the things found by name. Returns ("look" or "open", path), or None."""
+    say("  I found these on your Mac:", "bold")
+    for number, path in enumerate(matches, 1):
+        console.print(Text(f"    {number}   ", style="bold cyan") + Text(tilde(path)))
+    console.print()
+    say("  Type a number to look at it, or o and a number to open it in Finder (like o1).", "bold")
+    while True:
+        choice = ui.ask("  Just Enter = none of these:").lower().replace(" ", "")
+        if not choice:
+            return None
+        m = re.fullmatch(r"([oخ]?)(\d+)", choice)
+        if m and 1 <= int(m.group(2)) <= len(matches):
+            return ("open" if m.group(1) else "look"), matches[int(m.group(2)) - 1]
+        say("  That isn't in the list. Try again.", "yellow")
+
+
+def ask_about_mac(question: str) -> int:
+    """A question that isn't a place: offer things with that name, then answer from facts about the Mac."""
+    with ui.waiting("Looking on your Mac..."):
+        matches = assistant.find_by_name(question)
+    if matches and interactive():
+        picked = pick_match(matches)
+        if picked:
+            action, path = picked
+            if action == "open":
+                open_in_finder(path)
+                say(f"  Opened {tilde(path)}", "green")
+                return 0
+            with ui.waiting("Looking at it..."):
+                facts = assistant.file_facts(path)
+            explain(facts)
             return 0
+    with ui.waiting("Collecting facts about your Mac (a few seconds)..."):
+        scans = store.latest_scans(1)
+        facts = assistant.mac_facts(scans[0] if scans else None)
+    explain(facts, question)
+    return 0
+
+
+def cmd_ask(text: str | None = None) -> int:
+    ui.header("Ask about your Mac, or about a file or folder.")
+    if not text:
+        if not interactive():
+            say("  Say what to ask about, like: macclean ask ~/Downloads", "yellow")
+            return 1
+        say("  Type a question, or the name of a file or folder, or drag one here. Then press Enter.")
+        text = ui.ask("  >", digits=False)
+    path, question = assistant.understand(text)
+    if not path:
+        return ask_about_mac(question) if question else 0
     with ui.waiting("Looking at it..."):
         facts = assistant.file_facts(path)
     if not facts["exists"]:
-        say(f"  I can't find {facts['path']}. Check the name and try again.", "yellow")
+        say(f"  I can't find {tilde(facts['path'])}. Check the name and try again.", "yellow")
         return 1
-    explain(facts)
+    explain(facts, question)
     return 0
+
+
+def cmd_key(action: str = "status") -> int:
+    """The user's own Claude API key: save it, remove it, or say where answers come from."""
+    if action == "remove":
+        say("  The key was removed from your Mac's Keychain." if keychain.remove() else "  Couldn't remove it.")
+    elif action == "set":
+        if not interactive():
+            say("  This needs a Terminal window, so the key can be typed without showing it.", "yellow")
+            return 1
+        say("  Paste your Claude API key and press Enter. Nothing appears while you paste - that's normal.")
+        say("  It is saved only in this Mac's Keychain. Just Enter = go back.", "grey62")
+        key = getpass.getpass("  > ").strip()
+        if not key:
+            return 0
+        if not keychain.looks_right(key):
+            say("  That doesn't look like a Claude API key. It starts with sk-ant-", "yellow")
+            return 1
+        if not keychain.save(key):
+            say("  Your Mac's Keychain didn't accept it, so it wasn't saved.", "yellow")
+            return 1
+        say("  Saved.", "green")
+        if assistant.api_library_installed():
+            try:
+                with ui.waiting("Checking it with Claude (free)..."):
+                    assistant.check_key()
+                say("  Claude accepted the key.", "green")
+            except assistant.AssistantError as e:
+                say(f"  {e}", "yellow")
+    if keychain.exists() and not assistant.api_library_installed():
+        say("  One more step before the key can be used. Run this once in Terminal:", "yellow")
+        say(f"  {assistant.install_command()}", "bold")
+    ui.assistant_status(assistant.engine(), keychain.exists())
+    return 0
+
+
+def key_menu() -> None:
+    ui.header("Smart assistant settings")
+    saved = keychain.exists()
+    ui.assistant_status(assistant.engine(), saved)
+    console.print()
+    say(f"    1   {'Change' if saved else 'Add'} my Claude API key", "bold")
+    if saved:
+        say("    2   Remove my Claude API key", "bold")
+    console.print()
+    choice = ui.ask("  Type a number, or just Enter to go back:")
+    if choice == "1":
+        cmd_key("set")
+    elif choice == "2" and saved:
+        cmd_key("remove")
 
 
 # --- low-space alert -----------------------------------------------------------------
@@ -468,14 +571,15 @@ def menu_items() -> list[tuple[str, str, str]]:
     cfg = watch.settings()
     alert = f"on, below {cfg['below_gb']:g} GB" if cfg["enabled"] else "off"
     return [
-        ("1", "Scan my Mac and clean up", "the scan only reads; nothing is deleted without your OK"),
+        ("1", "Scan my Mac and clean up", "nothing is deleted without your OK"),
         ("2", "Clean up using the last scan", "no new scan"),
         ("3", "Cleanup history", "what was deleted, and when"),
         ("4", "Put items back from the Trash", "undo a cleanup"),
         ("5", "Open the last report", "in Arabic, in your browser"),
         ("6", "Check memory and CPU", "see what slows your Mac down"),
-        ("7", "Ask about a file or folder", "smart assistant"),
+        ("7", "Ask a question", "about your Mac, a file or a folder"),
         ("8", "Low-space alert", alert),
+        ("9", "Smart assistant settings", f"answers: {assistant.engine()}"),
         ("0", "Exit", ""),
     ]
 
@@ -491,7 +595,7 @@ def menu() -> int:
         console.print()
         choice = ui.ask("  Type a number and press Enter:")
         actions_by_key = {"1": cmd_scan, "2": cmd_clean, "3": cmd_history, "4": cmd_restore, "5": cmd_last,
-                          "6": cmd_top, "7": cmd_ask, "8": watch_menu}
+                          "6": cmd_top, "7": cmd_ask, "8": watch_menu, "9": key_menu}
         if choice in actions_by_key:
             actions_by_key[choice]()
             if choice != "6":  # it already waits for Enter before going back
@@ -529,8 +633,10 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("last", help="open the last report")
     p_top = sub.add_parser("top", help="check memory and CPU, and close programs you choose")
     p_top.add_argument("--no-open", action="store_true", help="don't open the explanation in the browser")
-    p_ask = sub.add_parser("ask", help="ask the smart assistant about a file or folder")
-    p_ask.add_argument("path", nargs="*", help="the file or folder (you can drag it into Terminal)")
+    p_ask = sub.add_parser("ask", help="ask the smart assistant about your Mac, a file or a folder")
+    p_ask.add_argument("text", nargs="*", help="a question, or a file or folder (you can drag it into Terminal)")
+    p_key = sub.add_parser("key", help="use your own Claude API key (kept in the Keychain)")
+    p_key.add_argument("action", nargs="?", default="status", choices=["set", "remove", "status"])
     p_watch = sub.add_parser("watch", help="get alerted when free disk space is low")
     p_watch.add_argument("action", nargs="?", default="status", choices=["on", "off", "status", "test", "check"])
     p_watch.add_argument("--below", type=float, metavar="GB", help="alert when free space is below this (default 20)")
@@ -551,7 +657,9 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "top":
             return cmd_top(open_report=not args.no_open)
         if args.command == "ask":
-            return cmd_ask(" ".join(args.path) or None)
+            return cmd_ask(" ".join(args.text) or None)
+        if args.command == "key":
+            return cmd_key(args.action)
         if args.command == "watch":
             return cmd_watch(args.action, args.below)
         return menu()

@@ -35,7 +35,10 @@ STEP_LABELS = {
 
 
 def say(text: str = "", style: str = "") -> None:
-    console.print(Text(text, style=style))
+    """Print one line. When it is too long for the window, the rest stays under its own start."""
+    start = len(text) - len(text.lstrip(" "))
+    line = Text(text[start:], style=style)
+    console.print(Padding.indent(line, start) if start and "\n" not in text else Text(text, style=style))
 
 
 def header(subtitle: str = "") -> None:
@@ -313,9 +316,24 @@ def answer(text: str) -> None:
 
 
 def facts(lines: list[tuple[str, str]]) -> None:
-    width = max((len(label) for label, _ in lines), default=0) + 1
+    table = Table.grid(padding=(0, 2))
+    table.add_column(style="grey62", no_wrap=True)
+    table.add_column()
     for label, value in lines:
-        console.print(Text(f"  {label + ':':<{width}}  ", style="grey62") + Text(value))
+        table.add_row(f"{label}:", Text(value))
+    console.print(Padding.indent(table, 2))
+
+
+def assistant_status(engine: str, key_saved: bool) -> None:
+    if engine == "off":
+        say("  Smart answers are off. Add a Claude API key, or install Claude Code and sign in.", "yellow")
+        return
+    say(f"  Answers come from: {engine}", "green")
+    if engine == "Claude API":
+        say("  Each answer is charged to your API key, usually a few cents or less.", "grey62")
+    else:
+        say("  It uses your Claude subscription, so an API key isn't required.", "grey62")
+    say(f"  API key in the Keychain: {'yes' if key_saved else 'no'}", "grey62")
 
 
 # --- memory and CPU ----------------------------------------------------------------

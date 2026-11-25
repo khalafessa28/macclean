@@ -637,6 +637,8 @@ def write_processes_report(snap: dict) -> Path:
 
 # --- assistant answer page -------------------------------------------------------------
 
+HOME_FOLDER_NAMES = {"Desktop": "سطح المكتب", "Documents": "المستندات", "Downloads": "التنزيلات", "Pictures": "الصور",
+                     "Movies": "الأفلام", "Music": "الموسيقى"}
 FILE_KIND_AR = {"file": "ملف", "folder": "مجلد", "app": "تطبيق", "link": "اختصار يشير إلى مكان آخر"}
 
 
@@ -647,6 +649,20 @@ def arabic_day(iso: str) -> str:
 
 def _fact_rows(facts: dict) -> list[tuple[str, str]]:
     rows = []
+    if facts["subject"] == "mac":
+        if facts.get("total"):
+            rows.append(("القرص", f"{_size(facts['free'])} متاحة من {_size(facts['total'])}"))
+        counts = facts["counts"]
+        least = "" if counts["complete"] else "على الأقل "
+        rows.append(("مجلداتك", f"{least}{counts['folders']:,} مجلد و {counts['files']:,} ملف (بدون المجلدات المخفية ومجلدات النظام)"))
+        for name, (direct, total) in counts["places"].items():
+            rows.append((HOME_FOLDER_NAMES.get(name, name), f"{direct:,} مباشرة داخله، و {total:,} في المجموع"))
+        if facts.get("scan_date"):
+            rows.append(("آخر فحص", escape(arabic_day(facts["scan_date"]))))
+            rows.append(("آمن للحذف", _size(facts["totals"][SAFE])))
+            rows.append(("يحتاج قرارك", _size(facts["totals"][REVIEW])))
+            rows.append(("أكبر النتائج", "، ".join(f"{_ltr(n)} {_size(sz)}" for n, sz, _ in facts["biggest"])))
+        return rows
     if facts["subject"] == "program":
         rows.append(("البرنامج", escape(facts["name"]) + (f" ({facts['processes']} عملية)" if facts["processes"] > 1 else "")))
         rows.append(("المكان", _ltr(tilde(facts["path"]))))
@@ -722,11 +738,12 @@ def render_answer_html(facts: dict, answer: str | None, source: str | None, crea
         body.append("""<section><h2>المساعد الذكي غير مفعّل</h2>
 <p>لتحصل على شرح كامل، فعّل المساعد بإحدى طريقتين:</p>
 <ol><li>ثبّت تطبيق Claude Code وسجّل الدخول فيه مرة واحدة (يستخدم اشتراكك في Claude).</li>
-<li>أو أضف مفتاح Claude API باسم <code dir="ltr">ANTHROPIC_API_KEY</code>.</li></ol>
+<li>أو أضف مفتاح Claude API الخاص بك: اختر 9 من قائمة الأداة، أو اكتب <code dir="ltr">macclean key set</code>.</li></ol>
 <p class="muted">التفاصيل في ملف README.</p></section>""")
     header = (f'<p class="muted">{escape(arabic_date(created))}</p>'
               '<span class="badge">✓ المساعد يرى المعلومات المعروضة هنا فقط، ولا يرى محتوى أي ملف.</span>')
-    return _page(f"ما هذا؟ {facts['name']}", header, "".join(body))
+    title = "إجابات عن جهازك" if facts["subject"] == "mac" else f"ما هذا؟ {facts['name']}"
+    return _page(title, header, "".join(body))
 
 
 def write_answer_page(facts: dict, answer: str | None, source: str | None) -> Path:
