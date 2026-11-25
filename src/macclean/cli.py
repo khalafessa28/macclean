@@ -509,8 +509,9 @@ def _turn_on(below: float | None) -> int:
     if not ok:
         say(f"  Couldn't turn it on: {err}", "yellow")
         return 1
-    say("  Done. Your Mac checks free space every 30 minutes. When it's low you'll get a notification", "green")
-    say("  and a scan opens in Terminal. macOS may show a note that a background item was added.", "green")
+    say("  Done. Your Mac checks free space every 30 minutes. When it's low you'll get a notification "
+        "and a scan opens in Terminal.", "green")
+    say("  macOS may show a note that python can run in the background. That is this check.", "grey62")
     return 0
 
 
@@ -529,7 +530,8 @@ def cmd_watch(action: str = "status", below: float | None = None) -> int:
         if not watch.try_alert():
             say("  Neither the notification nor the scan could be opened.", "yellow")
             code = 1
-    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_working(), watch.last_check())
+    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_working(), watch.last_check(),
+                    watch.is_starting())
     return code
 
 
@@ -538,7 +540,8 @@ def watch_menu() -> None:
     say("  When free disk space drops below a limit you choose, your Mac shows a notification")
     say("  and opens a scan in Terminal that shows what you can delete.")
     console.print()
-    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_working(), watch.last_check())
+    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_working(), watch.last_check(),
+                    watch.is_starting())
     console.print()
     enabled = watch.settings()["enabled"]
     say(f"    1   {'Change the limit' if enabled else 'Turn it on'}", "bold")

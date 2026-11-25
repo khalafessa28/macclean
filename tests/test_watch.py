@@ -102,11 +102,31 @@ def test_settings_survive_missing_or_broken_config(folder):
         assert watch.check(NOW) == "off"
 
 
-def test_turning_on_is_undone_when_the_job_never_runs(folder, monkeypatch):
+def launchctl(monkeypatch, printed, ok=True):
     monkeypatch.setattr(watch, "_wait_for_first_check", lambda: False)
-    ok, error = watch.enable(20)
-    assert not ok and "didn't run" in error
-    assert not watch.settings()["enabled"] and not watch.PLIST.exists()
+    monkeypatch.setattr(watch, "run", lambda args, **kw: CmdResult(0 if ok or args[1] != "print" else 113, printed, ""))
+
+
+def test_turning_on_is_undone_when_the_job_fails(folder, monkeypatch):
+    for printed, ok in (("\tstate = not running\n\tlast exit code = 2\n", True), ("", False)):
+        launchctl(monkeypatch, printed, ok)
+        done, error = watch.enable(20)
+        assert not done and "didn't work" in error
+        assert not watch.settings()["enabled"] and not watch.PLIST.exists()
+
+
+def test_a_busy_mac_is_not_a_failure(folder, monkeypatch, capsys):
+    launchctl(monkeypatch, "\tstate = running\n\tpid = 4711\n\tlast exit code = (never exited)\n")
+    assert cli.main(["watch", "on", "--below", "10"]) == 0
+    out = " ".join(capsys.readouterr().out.split())
+    assert "hasn't finished yet" in out and "Couldn't" not in out
+    assert watch.settings()["enabled"] and watch.PLIST.exists() and watch.is_starting()
+    later = datetime.now().astimezone() + timedelta(hours=5)
+    assert not watch.is_starting(later) and not watch.is_working(later)
+
+
+def test_the_check_does_not_run_at_the_lowest_priority(folder):
+    assert not {"ProcessType", "LowPriorityIO", "Nice"} & set(watch.launch_agent())
 
 
 def test_turning_on_and_off(folder, monkeypatch):

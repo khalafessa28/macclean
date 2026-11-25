@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import os
 import plistlib
+import re
 import shlex
 import shutil
 import sys
@@ -46,9 +47,13 @@ def _scan_script() -> Path:
     return APP_DIR / "low-space-scan.command"
 
 
-def settings() -> dict:
+def _watch_config() -> dict:
     cfg = read_json(_config()).get("watch")
-    cfg = cfg if isinstance(cfg, dict) else {}
+    return cfg if isinstance(cfg, dict) else {}
+
+
+def settings() -> dict:
+    cfg = _watch_config()
     below = cfg.get("below_gb")
     return {"enabled": bool(cfg.get("enabled")), "below_gb": below if valid_limit(below) else DEFAULT_BELOW_GB,
             "terminal": cfg.get("terminal") or "Terminal"}
@@ -75,9 +80,8 @@ def launch_agent(python: str | None = None) -> dict:
         "ProgramArguments": [python, "-I", "-S", str(_check_script()), str(APP_DIR)],
         "StartInterval": CHECK_EVERY,
         "RunAtLoad": True,
-        "ProcessType": "Background",
-        "LowPriorityIO": True,
-        "Nice": 10,
+        # Normal priority on purpose. The check takes a fraction of a second, but at the lowest priority
+        # it didn't start at all while the Mac was busy (measured: 27 seconds instead of 4).
         "StandardOutPath": str(LOGS_DIR / "watch.log"),
         "StandardErrorPath": str(LOGS_DIR / "watch.log"),
     }
@@ -105,6 +109,15 @@ def is_loaded() -> bool:
     return run(["launchctl", "print", f"{_domain()}/{LABEL}"], timeout=10).ok
 
 
+def has_failed() -> bool:
+    """The job ran and ended with an error, or isn't registered. Being slow to start isn't a failure."""
+    r = run(["launchctl", "print", f"{_domain()}/{LABEL}"], timeout=10)
+    if not r.ok:
+        return True
+    m = re.search(r"^\s*last exit code = (\d+)", r.out, re.MULTILINE)
+    return bool(m) and m.group(1) != "0"
+
+
 def last_check() -> datetime | None:
     try:
         return datetime.fromisoformat(read_json(_state()).get("last_check") or "")
@@ -116,6 +129,16 @@ def is_working(now: datetime | None = None) -> bool:
     """The job is registered, and it really ran lately (macOS can stop a job without saying so)."""
     checked = last_check()
     return bool(checked) and (now or datetime.now().astimezone()) - checked < LATE_AFTER and is_loaded()
+
+
+def is_starting(now: datetime | None = None) -> bool:
+    """Turned on a short while ago, and the first check hasn't finished yet."""
+    try:
+        since = datetime.fromisoformat(_watch_config().get("enabled_at") or "")
+    except (ValueError, TypeError):
+        return False
+    return (settings()["enabled"] and not last_check() and is_loaded()
+            and (now or datetime.now().astimezone()) - since < LATE_AFTER)
 
 
 def _wait_for_first_check(seconds: float = 30) -> bool:
@@ -130,7 +153,8 @@ def _wait_for_first_check(seconds: float = 30) -> bool:
 def enable(below_gb: float) -> tuple[bool, str]:
     """Turn the alert on (or change its limit). Returns (ok, error message)."""
     app = system.terminal_app_name()
-    _save_settings(enabled=True, below_gb=below_gb, terminal=app if app in ("Terminal", "iTerm") else "Terminal")
+    _save_settings(enabled=True, below_gb=below_gb, terminal=app if app in ("Terminal", "iTerm") else "Terminal",
+                   enabled_at=datetime.now().astimezone().isoformat(timespec="seconds"))
     _state().unlink(missing_ok=True)  # a fresh start: alert on the next check if space is already low
     _write_scripts()
     LOGS_DIR.mkdir(parents=True, exist_ok=True)
@@ -141,9 +165,9 @@ def enable(below_gb: float) -> tuple[bool, str]:
     if not r.ok and not is_loaded():
         disable()
         return False, (r.err or r.out).strip()
-    if not _wait_for_first_check():  # it starts right away, so silence means macOS is blocking it
+    if not _wait_for_first_check() and has_failed():
         disable()
-        return False, f"the background check didn't run. Details: {LOGS_DIR / 'watch.log'}"
+        return False, f"the background check didn't work. Details: {LOGS_DIR / 'watch.log'}"
     return True, ""
 
 

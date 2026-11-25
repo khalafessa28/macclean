@@ -396,9 +396,12 @@ def low_space(free: int, below: int) -> None:
     console.print()
 
 
-def watch_status(cfg: dict, free: int, working: bool, checked: datetime | None) -> None:
+def watch_status(cfg: dict, free: int, working: bool, checked: datetime | None, starting: bool = False) -> None:
     if cfg["enabled"] and working:
         say(f"  Low-space alert: ON. You'll be alerted when free space drops below {cfg['below_gb']:g} GB.", "green")
+    elif starting:
+        say("  Low-space alert: turned on. Your Mac is busy, so its first check hasn't finished yet. "
+            "Look again in a few minutes: macclean watch status", "yellow")
     elif cfg["enabled"]:
         say("  Low-space alert: turned on, but its background check isn't running. Turn it on again to fix.",
             "yellow")
