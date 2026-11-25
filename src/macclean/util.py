@@ -23,7 +23,8 @@ class CmdResult:
         return self.code == 0
 
 
-def run(args: list[str], timeout: float | None = 120, env: dict | None = None) -> CmdResult:
+def run(args: list[str], timeout: float | None = 120, env: dict | None = None, input: str | None = None,
+        cwd: str | None = None) -> CmdResult:
     """Run a command and capture its output. Never raises for common failures."""
     try:
         p = subprocess.run(
@@ -34,7 +35,9 @@ def run(args: list[str], timeout: float | None = 120, env: dict | None = None) -
             errors="replace",
             timeout=timeout,
             env={**os.environ, **env} if env else None,
-            stdin=subprocess.DEVNULL,
+            input=input,
+            stdin=subprocess.DEVNULL if input is None else None,
+            cwd=cwd,
         )
         return CmdResult(p.returncode, p.stdout, p.stderr)
     except FileNotFoundError:
@@ -143,3 +146,10 @@ def human(n: int | None) -> str:
 
 def tilde(path: str) -> str:
     return "~" + path[len(HOME):] if is_under(path, HOME) else path
+
+
+def human_memory(n: int) -> str:
+    """Memory in binary units, like Activity Monitor (16 GB of RAM shows as 16 GB, not 17.2)."""
+    if n < 1024**3:
+        return f"{max(n, 0) / 1024**2:.0f} MB"
+    return f"{n / 1024**3:.1f} GB"

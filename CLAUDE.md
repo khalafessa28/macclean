@@ -8,4 +8,7 @@ macOS disk space auditor and cleaner. Python 3.11+, `rich` and `textual`, manage
 - User-facing Arabic strings live in `rules.py`, `scanner.py` and `report.py`; English terminal strings in `ui.py`, `browser.py`, `cleaner.py` and `cli.py`. Keep them simple, with no jargon.
 - Never classify Xcode, Claude or PyCharm data as "safe" (`rules.PROTECTED_APPS`).
 - Scanning is read-only. Deletion (`cleaner.py`) needs per-item confirmation, prefers the Trash (`/usr/bin/trash`), checks every path again (`cleaner.check_path`), and records every action in the SQLite history (`store.py`) and the log file. Only commands in `cleaner.RUNNABLE` are ever run.
+- Closing programs (`monitor.py` reads, `actions.py` acts): only the user's own processes, never 🔴 system ones; ask per program (protected apps twice), quit politely first (AppleScript, then SIGTERM), force only after asking, log to `actions.log`.
+- Smart assistant (`assistant.py`): Claude sees metadata only, never file contents. Claude API when credentials exist, else `claude -p` with tools, skills and MCP off. Terminal answers in English; Arabic only in the browser page.
+- Low-space alert (`watch.py`): a LaunchAgent runs `python -m macclean watch check` every 30 minutes and opens Terminal with `scan --low-space`.
 - Tests: `uv run pytest`. Installed command: `uv tool install --editable .` → `macclean`.

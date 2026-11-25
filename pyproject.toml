@@ -5,6 +5,7 @@ description = "macOS disk space auditor and cleaner: scans your Mac, explains in
 readme = "README.md"
 requires-python = ">=3.11"
 dependencies = [
+    "anthropic>=1.15",
     "rich>=13.7",
     "textual>=8.2.8",
 ]
