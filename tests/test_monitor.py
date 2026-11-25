@@ -1,7 +1,11 @@
 import json
 import os
+import signal
+import sys
 
-from macclean import actions, monitor, report
+import pytest
+
+from macclean import actions, cli, monitor, report, store, ui
 from macclean.rules import KEEP, REVIEW, SAFE
 from macclean.util import CmdResult, human_memory
 
@@ -192,3 +196,142 @@ def test_arabic_counts():
     assert report.arabic_age(5 * 86400) == "5 أيام"
     assert report.arabic_age(20 * 86400) == "20 يوماً"
     assert report.arabic_age(30) == "دقيقة واحدة"
+
+
+RUNTIME = "/Library/Developer/CoreSimulator/Volumes/iOS_1/Runtimes/iOS 26.5.simruntime/Contents/Resources/RuntimeRoot"
+
+
+def _build(procs, monkeypatch=None, ids=None, self_pids=()):
+    if monkeypatch:
+        monkeypatch.setattr(monitor, "bundle_info", lambda b: {"bundle_id": (ids or {}).get(b, ""), "electron": False})
+    return monitor.build_groups(procs, my_uid=501, self_pids=set(self_pids))
+
+
+def test_macos_programs_are_never_mixed_with_others_of_the_same_name():
+    groups = _build([
+        _proc(10, f"{RUNTIME}/usr/libexec/akd"),  # comes first, so it used to decide for the whole name
+        _proc(11, "/System/Library/PrivateFrameworks/AuthKit.framework/Versions/A/Support/akd"),
+        _proc(12, "/opt/tools/akd"),
+    ])
+    by_path = {g["path"]: g for g in groups}
+    assert len(groups) == 3
+    mac = by_path["/System/Library/PrivateFrameworks/AuthKit.framework/Versions/A/Support/akd"]
+    assert (mac["kind"], mac["action"], mac["pids"]) == ("system", None, [11])
+    assert by_path["/opt/tools/akd"]["pids"] == [12]
+
+
+def test_everything_in_the_simulators_is_one_protected_row_that_is_not_closed_here():
+    groups = _build([
+        _proc(20, f"{RUNTIME}/Applications/Photos.app/Photos"),
+        _proc(21, f"{RUNTIME}/usr/libexec/backboardd"),
+        _proc(22, f"{HOME}/Library/Developer/CoreSimulator/Devices/X/data/Containers/Bundle/Application/Y/Lift.app/Lift"),
+        _proc(23, "/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/x/SimMetalHost", uid=0),
+    ])
+    (sim,) = groups
+    assert sim["name"] == "iPhone Simulator" and sim["count"] == 4
+    assert (sim["kind"], sim["action"], sim["app"]) == ("simulator", None, "Xcode")
+    assert "simctl shutdown" in sim["tip"]
+
+
+def test_apps_are_only_asked_to_quit_by_an_id_of_their_own(monkeypatch):
+    ids = {"/Applications/Xcode.app": "com.apple.dt.Xcode", "/Applications/Xcode-beta.app": "com.apple.dt.Xcode",
+           "/Applications/Notes+.app": "com.example.notes"}
+    groups = {g["name"]: g for g in _build([
+        _proc(30, "/Applications/Xcode.app/Contents/MacOS/Xcode"),
+        _proc(31, "/Applications/Xcode-beta.app/Contents/MacOS/Xcode"),
+        _proc(32, "/Applications/Notes+.app/Contents/MacOS/Notes"),
+        _proc(33, "/Applications/Photos.app/Photos"),  # no Info.plist where Mac apps keep it
+    ], monkeypatch, ids)}
+    assert groups["Notes+"]["action"] == "quit"
+    assert {groups[n]["action"] for n in ("Xcode", "Xcode-beta", "Photos")} == {"stop"}
+    assert groups["Photos"]["level"] == REVIEW
+
+    calls = []
+    monkeypatch.setattr(actions, "run", lambda args, **kw: calls.append(args) or CmdResult(0, "", ""))
+    assert actions.quit_app(groups["Photos"]) == "failed" and calls == []
+    assert actions.quit_app(groups["Notes+"]) == "asked" and calls[0][-1] == "com.example.notes"
+
+
+def test_programs_started_by_a_protected_app_are_protected_and_separate(monkeypatch):
+    groups = [g for g in _build([
+        _proc(40, "/Applications/Claude.app/Contents/MacOS/Claude"),
+        _proc(41, "/opt/homebrew/bin/node", ppid=40),
+        _proc(42, "/opt/homebrew/bin/node", ppid=1),
+        _proc(43, "/Library/Developer/PrivateFrameworks/CoreDevice.framework/CoreDeviceService"),
+    ], monkeypatch) if not g["path"].endswith(".app")]
+    assert {(g["name"], g["app"], tuple(g["pids"])) for g in groups} == {
+        ("node", "Claude", (41,)), ("node", None, (42,)), ("CoreDeviceService", "Xcode", (43,))}
+
+
+def test_a_program_in_an_unknown_place_is_not_offered():
+    (g,) = _build([_proc(50, "notifyutil")])
+    assert (g["kind"], g["action"]) == ("system", None)
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="asks macOS")
+def test_the_real_place_of_a_program_comes_from_macos():
+    assert monitor.program_path(os.getpid()).startswith("/")
+    assert monitor.program_path(1) == "/sbin/launchd"
+
+
+def _closable(**kw):
+    return {"name": "Tool", "path": "/opt/tool", "action": "stop", "kind": "background", "app": None, "count": 1,
+            "pids": [100], "procs": [[100, "/opt/tool"]], "mem": 1024**2, "cpu": 0.0, "bundle_id": "", **kw}
+
+
+@pytest.fixture
+def closing(tmp_path, monkeypatch):
+    monkeypatch.setattr(actions, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(actions, "ACTIONS_LOG", tmp_path / "actions.log")
+    monkeypatch.setattr(ui, "ask_yes_no", lambda *a, **kw: True)
+    sent = []
+    monkeypatch.setattr(actions, "send", lambda pids, sig=signal.SIGTERM: sent.append((list(pids), sig)) or [])
+    return sent, lambda: [json.loads(x) for x in (tmp_path / "actions.log").read_text().splitlines()]
+
+
+def test_before_forcing_the_program_is_checked_again(closing, monkeypatch):
+    sent, entries = closing
+    alive = iter([[100], [100], []])  # at the start, at the stop, and gone by the time you said yes to forcing
+    monkeypatch.setattr(actions, "still_running", lambda g: next(alive))
+    waits = iter([[100], []])
+    monkeypatch.setattr(actions, "wait_gone", lambda g, t: next(waits))
+    cli.close_program(_closable())
+    assert sent == [([100], signal.SIGTERM), ([], signal.SIGKILL)]
+    assert entries()[0]["steps"] == ["stop", "force"] and entries()[0]["result"] == "closed"
+
+
+def test_stopping_half_way_is_still_logged(closing, monkeypatch):
+    sent, entries = closing
+    monkeypatch.setattr(actions, "still_running", lambda g: [100])
+
+    def control_c(g, timeout):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(actions, "wait_gone", control_c)
+    with pytest.raises(KeyboardInterrupt):
+        cli.close_program(_closable())
+    assert sent and entries()[0]["result"] == "interrupted" and entries()[0]["steps"] == ["stop"]
+
+
+def test_the_simulator_row_is_explained_not_closed(closing, capsys):
+    sent, _ = closing
+    cli.close_program(_closable(kind="simulator", action=None, name="iPhone Simulator", app="Xcode"))
+    assert sent == [] and "xcrun simctl shutdown all" in capsys.readouterr().out
+
+
+def test_the_last_report_is_never_a_memory_or_assistant_page(tmp_path, monkeypatch):
+    monkeypatch.setattr(report, "REPORTS_DIR", tmp_path)
+    assert report.latest_report() is None
+    for age, name in enumerate(["explain-3.html", "memory-cpu-2.html", "cleanup-1-x.html", "report-0.html"]):
+        (tmp_path / name).write_text("x")
+        os.utime(tmp_path / name, (1000 - age, 1000 - age))
+    assert report.latest_report().name == "cleanup-1-x.html"
+
+
+def test_unexpected_errors_are_one_plain_sentence(tmp_path, monkeypatch, capsys):
+    monkeypatch.setattr(store, "LOGS_DIR", tmp_path)
+    monkeypatch.setattr(cli, "cmd_top", lambda open_report=True: {}["secret_detail"])
+    assert cli.main(["top"]) == 1
+    out, err = capsys.readouterr()
+    assert "something went wrong" in out and "secret_detail" not in out + err
+    assert "secret_detail" in (tmp_path / "error.log").read_text()

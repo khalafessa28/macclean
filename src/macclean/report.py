@@ -460,7 +460,9 @@ def write_cleanup_report(scan: dict, cleanup: dict, diff: dict | None = None) ->
 
 
 def latest_report() -> Path | None:
-    reports = sorted(REPORTS_DIR.glob("*.html"), key=lambda p: p.stat().st_mtime) if REPORTS_DIR.is_dir() else []
+    """The newest scan or cleanup report (not the memory or assistant pages saved beside them)."""
+    found = [*REPORTS_DIR.glob("report-*.html"), *REPORTS_DIR.glob("cleanup-*.html")]
+    reports = sorted(found, key=lambda p: p.stat().st_mtime)
     return reports[-1] if reports else None
 
 
@@ -500,7 +502,8 @@ CPU_STATUS = {
     "bad": "المعالج مشغول جداً، وقد تسمع صوت المروحة ويسخن الجهاز. انظر في القائمة بالأسفل أي البرامج تستهلكه.",
 }
 KIND_AR = {"app": "تطبيق فتحته", "background": "برنامج يعمل في الخلفية", "system": "جزء من نظام macOS",
-           "other": "يعمل لحساب النظام أو مستخدم آخر", "self": "النافذة التي تشغّل هذه الأداة"}
+           "other": "يعمل لحساب النظام أو مستخدم آخر", "simulator": "محاكي iPhone من Xcode",
+           "self": "النافذة التي تشغّل هذه الأداة"}
 
 
 def _memory(m: dict) -> str:
@@ -722,7 +725,7 @@ def render_answer_html(facts: dict, answer: str | None, source: str | None, crea
 <li>أو أضف مفتاح Claude API باسم <code dir="ltr">ANTHROPIC_API_KEY</code>.</li></ol>
 <p class="muted">التفاصيل في ملف README.</p></section>""")
     header = (f'<p class="muted">{escape(arabic_date(created))}</p>'
-              '<span class="badge">✓ المساعد يرى الاسم والمكان والحجم والتواريخ فقط، ولا يقرأ محتوى أي ملف.</span>')
+              '<span class="badge">✓ المساعد يرى المعلومات المعروضة هنا فقط، ولا يرى محتوى أي ملف.</span>')
     return _page(f"ما هذا؟ {facts['name']}", header, "".join(body))
 
 

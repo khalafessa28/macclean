@@ -18,10 +18,9 @@ from macclean.util import run
 ACTIONS_LOG = LOGS_DIR / "actions.log"
 
 # Asks a running app to quit, like Cmd+Q. Never launches an app that isn't running.
+# Apps are addressed by id only: a name can belong to two apps (Photos on the Mac and in a simulator).
 QUIT_BY_ID = ["on run argv", "set target to item 1 of argv",
               "if application id target is running then tell application id target to quit", "end run"]
-QUIT_BY_NAME = ["on run argv", "set target to item 1 of argv",
-                "if application target is running then tell application target to quit", "end run"]
 
 
 def log(action: str, **details) -> None:
@@ -56,12 +55,12 @@ def still_running(group: dict) -> list[int]:
 def quit_app(group: dict) -> str:
     """Ask the app to quit. Returns "asked", "waiting" (it may be asking to save), "cancelled",
     "not-allowed" (macOS blocked the request) or "failed"."""
-    target = group["bundle_id"] or group["name"]
-    lines = QUIT_BY_ID if group["bundle_id"] else QUIT_BY_NAME
+    if not group["bundle_id"]:
+        return "failed"
     args = ["osascript"]
-    for line in lines:
+    for line in QUIT_BY_ID:
         args += ["-e", line]
-    r = run([*args, target], timeout=20)
+    r = run([*args, group["bundle_id"]], timeout=20)
     if r.ok:
         return "asked"
     if r.code == 124:

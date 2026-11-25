@@ -1,7 +1,8 @@
 """Smart assistant: explains a file, folder or running program in plain words.
 
-Claude only ever sees the facts gathered here (name, place, size, dates, type, which app it
-belongs to), never what is inside a file. Answers come through the Claude API when an API key is
+Claude only ever sees the facts gathered here (name, place, size, dates, type, which app it belongs
+to, the site it was downloaded from, the names of the biggest things in a folder, which programs use
+it), never what is inside a file. Nothing is sent before the user asks a question. Answers come through the Claude API when an API key is
 set up, otherwise through the Claude Code command if it is installed. Without either, the facts
 and this tool's own knowledge are still shown.
 """
@@ -64,7 +65,8 @@ ARABIC_REQUEST = ("Write the explanation from this conversation again in simple 
 LEVEL_EN = {SAFE: "Safe to delete", REVIEW: "Needs your decision", KEEP: "Do not touch"}
 PROC_LEVEL_EN = {SAFE: "Can close", REVIEW: "Close with care", KEEP: "Don't close"}
 KIND_EN = {"app": "an app you opened", "background": "a background program", "system": "part of macOS",
-           "other": "runs for macOS or another user", "self": "the window running this tool"}
+           "other": "runs for macOS or another user", "simulator": "Xcode's iPhone simulator",
+           "self": "the window running this tool"}
 
 # Library sub-folders whose entries are named after the app that owns them.
 LIBRARY_DIRS = ("Application Support", "Caches", "Containers", "Group Containers", "Preferences", "Logs",
@@ -196,7 +198,8 @@ def file_facts(raw_path: str, apps: list[dict] | None = None) -> dict:
     else:
         facts["size"] = allocated_size(path)
     if kind == "file":
-        facts["type"] = run(["file", "-b", path], timeout=15).out.strip()[:200] or None
+        # Only the general type ("text/plain"): the full description repeats text from inside the file.
+        facts["type"] = run(["file", "-b", "--mime-type", "--", path], timeout=15).out.strip()[:100] or None
         facts["in_use_by"] = _in_use_by(path)
     if kind == "app":
         info = {}
@@ -288,7 +291,7 @@ def fact_lines(facts: dict) -> list[tuple[str, str]]:
     elif facts.get("spotlight_kind"):
         lines.append(("File type", facts["spotlight_kind"]))
     if facts.get("link_target"):
-        lines.append(("Points to", facts["link_target"]))
+        lines.append(("Points to", tilde(facts["link_target"])))
     if facts.get("bundle_id"):
         lines.append(("App id", f"{facts['bundle_id']}" + (f", version {facts['version']}" if facts.get("version") else "")))
     if facts.get("size") is not None:

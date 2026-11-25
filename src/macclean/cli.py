@@ -201,6 +201,9 @@ def close_program(g: dict) -> None:
     if not g["action"]:
         if g["kind"] == "self":
             say(f"  {g['name']} is the window running this tool, so it isn't closed from here.", "yellow")
+        elif g["kind"] == "simulator":
+            say("  Simulators are closed from the Simulator app (Cmd+Q), or by typing this in Terminal:", "yellow")
+            say("  xcrun simctl shutdown all", "yellow")
         else:
             say(f"  {g['name']} is part of macOS or runs for the system. Closing it can freeze your Mac,", "yellow")
             say("  so this tool doesn't offer it. The page in your browser explains what it does.", "yellow")
@@ -213,10 +216,12 @@ def close_program(g: dict) -> None:
     say(f"  {g['name']}: {count}{human_memory(g['mem'])} of memory, {g['cpu']:.0f}% CPU.", "bold")
     if g["action"] == "quit":
         say("  Closing works like pressing Cmd+Q: the app asks you to save your work first.")
+    elif g["kind"] == "app":
+        say("  This app can't be asked to quit, so it is stopped directly. Anything unsaved in it is lost.", "yellow")
     else:
         say("  It runs in the background. Stopping it ends whatever it is doing right now.")
     if g["app"]:
-        say(f"  ! This is {g['app']}, one of your protected apps.", "bold yellow")
+        say(f"  ! This belongs to {g['app']}, one of your protected apps.", "bold yellow")
         if not ui.ask_yes_no(f"Are you sure you want to close {g['name']}?", default=False):
             say("  OK, left it running.")
             return
@@ -224,15 +229,28 @@ def close_program(g: dict) -> None:
         say("  OK, left it running.")
         return
 
-    steps = []
+    steps: list[str] = []
+    result = "interrupted"  # what the log says if Control+C stops us half way
+    try:
+        result = _close(g, steps)
+    finally:
+        actions.log("close-program", name=g["name"], path=g["path"], pids=g["pids"], memory=g["mem"], steps=steps,
+                    result=result)
+    if result == "still running":
+        say("  It is still running. You can close it from its own window or menu.", "yellow")
+    elif result == "closed":
+        say(f"  Closed. It was using about {human_memory(g['mem'])} of memory.", "green")
+
+
+def _close(g: dict, steps: list[str]) -> str:
+    """Each step is noted just before it happens. Returns closed, still running or kept open."""
     if g["action"] == "quit":
+        steps.append("quit")
         outcome = actions.quit_app(g)
-        steps.append(f"quit:{outcome}")
+        steps[-1] = f"quit:{outcome}"
         if outcome == "cancelled":
-            actions.log("close-program", name=g["name"], path=g["path"], pids=g["pids"], steps=steps,
-                        result="kept open")
             say("  The app stayed open (Cancel was chosen).")
-            return
+            return "kept open"
         if outcome in ("not-allowed", "failed"):
             if outcome == "not-allowed":
                 say("  macOS didn't let this tool ask the app to quit. To allow it: System Settings >", "yellow")
@@ -240,35 +258,30 @@ def close_program(g: dict) -> None:
             else:
                 say("  Couldn't ask the app to quit.", "yellow")
             if not ui.ask_yes_no("Stop it directly instead? Anything unsaved in it will be lost.", default=False):
-                actions.log("close-program", name=g["name"], path=g["path"], pids=g["pids"], steps=steps,
-                            result="kept open")
                 say("  OK, left it running. You can quit it from its own menu.")
-                return
-            actions.send(actions.still_running(g))
+                return "kept open"
             steps.append("stop")
+            actions.send(actions.still_running(g))
     else:
-        actions.send(actions.still_running(g))
         steps.append("stop")
+        actions.send(actions.still_running(g))
 
     with ui.waiting("Waiting for it to close..."):
         left = actions.wait_gone(g, 15)
-    if left:
-        if g["action"] == "quit":
-            say("  It's still open. It may be asking you to save something - check its window.", "yellow")
-        else:
-            say("  It's still running.", "yellow")
-        if ui.ask_yes_no("Force it to close? Anything unsaved will be lost.", default=False):
-            actions.send(left, signal.SIGKILL)
-            steps.append("force")
-            with ui.waiting("Waiting for it to close..."):
-                left = actions.wait_gone(g, 5)
-    result = "still running" if left else "closed"
-    actions.log("close-program", name=g["name"], path=g["path"], pids=g["pids"], memory=g["mem"], steps=steps,
-                result=result)
-    if left:
-        say("  It is still running. You can close it from its own window or menu.", "yellow")
+    if not left:
+        return "closed"
+    if g["action"] == "quit":
+        say("  It's still open. It may be asking you to save something - check its window.", "yellow")
     else:
-        say(f"  Closed. It was using about {human_memory(g['mem'])} of memory.", "green")
+        say("  It's still running.", "yellow")
+    if not ui.ask_yes_no("Force it to close? Anything unsaved will be lost.", default=False):
+        return "still running"
+    steps.append("force")
+    # Checked again: minutes may have passed at the question, and macOS reuses process numbers.
+    actions.send(actions.still_running(g), signal.SIGKILL)
+    with ui.waiting("Waiting for it to close..."):
+        left = actions.wait_gone(g, 5)
+    return "still running" if left else "closed"
 
 
 def cmd_top(open_report: bool = True) -> int:
@@ -337,21 +350,24 @@ def explain(facts: dict) -> None:
             report.open_report(report.write_answer_page(facts, None, None))
         return
     convo = assistant.Conversation(facts, chat)
-    say(f"  Answers come from {chat.label}. It only sees the facts above, never what's inside.", "grey62")
-    question = ui.ask("  Type your question, or just press Enter for a general explanation:", digits=False) \
-        if interactive() else ""
+    if not interactive():
+        say("  To ask about it, run this in a Terminal window. Nothing was sent.", "grey62")
+        return
+    say(f"  Answers come from {chat.label}. Only the facts above are sent, never what's inside.", "grey62")
+    question = ui.ask("  Type a question, or ? for a general explanation (just Enter = go back, nothing is sent):",
+                      digits=False)
+    if not question:
+        return
     while True:
         if question.lower() in ARABIC_WORDS:
             _arabic_page(convo)
         else:
             try:
                 with ui.waiting("Thinking..."):
-                    answer = convo.ask(question or None)
+                    answer = convo.ask(None if question in ("?", "؟") else question)
                 ui.answer(answer)
             except assistant.AssistantError as e:
                 say(f"  {e}", "yellow")
-        if not interactive():
-            return
         console.print()
         say("  Ask another question, or type ar to read the answers in Arabic in your browser.", "bold")
         question = ui.ask("  Just Enter = finish:", digits=False)
@@ -381,8 +397,12 @@ def cmd_ask(path: str | None = None) -> int:
 # --- low-space alert -----------------------------------------------------------------
 
 def _turn_on(below: float | None) -> int:
+    below = watch.settings()["below_gb"] if below is None else below
+    if not watch.valid_limit(below):
+        say(f"  Please choose a number of GB between {watch.MIN_GB} and {watch.MAX_GB}.", "yellow")
+        return 1
     with ui.waiting("Setting up the background check..."):
-        ok, err = watch.enable(below or watch.settings()["below_gb"])
+        ok, err = watch.enable(below)
     if not ok:
         say(f"  Couldn't turn it on: {err}", "yellow")
         return 1
@@ -403,8 +423,10 @@ def cmd_watch(action: str = "status", below: float | None = None) -> int:
         say("  Low-space alert is off.")
     elif action == "test":
         say("  Showing the alert now, as if free space were low...")
-        watch.alert(watch.free_bytes(), watch.settings()["terminal"])
-    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_loaded())
+        if not watch.try_alert():
+            say("  Neither the notification nor the scan could be opened.", "yellow")
+            code = 1
+    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_working(), watch.last_check())
     return code
 
 
@@ -413,7 +435,7 @@ def watch_menu() -> None:
     say("  When free disk space drops below a limit you choose, your Mac shows a notification")
     say("  and opens a scan in Terminal that shows what you can delete.")
     console.print()
-    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_loaded())
+    ui.watch_status(watch.settings(), watch.free_bytes(), watch.is_working(), watch.last_check())
     console.print()
     enabled = watch.settings()["enabled"]
     say(f"    1   {'Change the limit' if enabled else 'Turn it on'}", "bold")
@@ -430,7 +452,7 @@ def watch_menu() -> None:
                 below = float(text) if text else float(default)
             except ValueError:
                 below = 0
-            if 1 <= below <= 2000:
+            if watch.valid_limit(below):
                 break
             say("  Please type a number of GB, like 20.", "yellow")
         _turn_on(below)
@@ -536,3 +558,6 @@ def main(argv: list[str] | None = None) -> int:
     except KeyboardInterrupt:
         say("\n\n  Stopped. Anything already done is saved in the history (menu 3).", "yellow")
         return 130
+    except Exception as e:  # shown as one plain sentence; the code and data go to the log
+        ui.unexpected(str(store.log_error(e)))
+        return 1

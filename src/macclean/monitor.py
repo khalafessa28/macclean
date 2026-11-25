@@ -5,12 +5,15 @@ Nothing in this module closes or changes anything; closing lives in actions.py.
 
 from __future__ import annotations
 
+import ctypes
 import fnmatch
 import os
 import plistlib
 import re
 import time
+from collections import Counter
 from datetime import datetime
+from functools import lru_cache
 from pathlib import Path
 
 from macclean import rules
@@ -21,7 +24,11 @@ from macclean.util import HOME, run
 # Apps the user opens. Bundles anywhere else under /System are part of macOS.
 APP_FOLDERS = ("/Applications/", f"{HOME}/Applications/", "/System/Applications/",
                "/System/Volumes/Preboot/Cryptexes/App/System/Applications/")
-SYSTEM_PREFIXES = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/", "/Library/Apple/")
+SYSTEM_PREFIXES = ("/System/", "/usr/libexec/", "/usr/sbin/", "/sbin/", "/usr/bin/", "/bin/", "/Library/Apple/",
+                   "/private/var/db/", "/private/var/run/")
+# Xcode's simulators run hundreds of programs, many with the same names as macOS's own.
+SIMULATOR_PARTS = ("/Developer/CoreSimulator/", ".simruntime/", "/CoreSimulator.framework/")
+SIMULATOR = "iPhone Simulator"
 SHELLS = {"zsh", "bash", "sh", "fish", "tmux", "screen"}
 
 TOP_BY_MEMORY = 12
@@ -176,6 +183,22 @@ def uptime_days() -> int | None:
     return int((time.time() - int(m.group(1))) // 86400) if m else None
 
 
+@lru_cache(maxsize=1)
+def _libproc():
+    return ctypes.CDLL("/usr/lib/libproc.dylib")
+
+
+def program_path(pid: int) -> str | None:
+    """Where the program really is. `ps` shows the name it was started with, which can be any text:
+    a simulator's program may show as /usr/libexec/pkd, exactly like the one that belongs to macOS."""
+    try:
+        buffer = ctypes.create_string_buffer(4096)
+        length = _libproc().proc_pidpath(pid, buffer, len(buffer))
+    except (OSError, AttributeError):  # not a Mac
+        return None
+    return buffer.raw[:length].decode(errors="replace") if length > 0 else None
+
+
 # --- grouping programs -------------------------------------------------------------
 
 def app_bundle(path: str) -> str | None:
@@ -229,12 +252,29 @@ def _rule_for(keys: set[str], path: str) -> rules.ProcessRule | None:
     return None
 
 
-def _protected(group: dict) -> str | None:
-    if group["bundle"]:
-        app = protected_app(group["bundle"])
+def is_simulator(path: str) -> bool:
+    return any(part in path for part in SIMULATOR_PARTS)
+
+
+@lru_cache(maxsize=4096)
+def _protected_path(path: str) -> str | None:
+    """The protected app (Xcode, Claude, PyCharm) this program is part of."""
+    bundle = app_bundle(path)
+    if bundle:
+        return protected_app(bundle) or next((a for a in rules.PROTECTED_APPS if Path(bundle).stem.startswith(a)), None)
+    rule = _rule_for({Path(path).name.lower()}, path)
+    return protected_app(path) or (rule.app if rule else None)
+
+
+def protected_owner(proc: dict, by_pid: dict[int, dict]) -> str | None:
+    """The protected app this program is part of, or that started it (like a server Claude runs)."""
+    cur, seen = proc, set()
+    while cur and cur["pid"] > 1 and cur["pid"] not in seen:
+        seen.add(cur["pid"])
+        app = _protected_path(cur["path"])
         if app:
             return app
-        return next((a for a in rules.PROTECTED_APPS if group["name"].startswith(a)), None)
+        cur = by_pid.get(cur["ppid"])
     return None
 
 
@@ -243,23 +283,27 @@ def classify(g: dict, my_uid: int) -> dict:
     bundle, path = g["bundle"], g["path"]
     if g["self"]:
         kind = "self"
+    elif g["simulator"]:
+        kind = "simulator"
     elif g["uids"] != {my_uid}:
         kind = "other"
     elif bundle:
         system_bundle = bundle.startswith(("/System/", "/Library/Apple/")) and not (bundle + "/").startswith(APP_FOLDERS)
         kind = "system" if system_bundle else "app"
-    elif path.startswith(SYSTEM_PREFIXES):
+    elif path.startswith(SYSTEM_PREFIXES) or not path.startswith("/"):  # an unknown place is never offered
         kind = "system"
     else:
         kind = "background"
 
     keys = {g["name"].lower(), Path(path).name.lower(), g["bundle_id"].lower()} - {""}
     rule = _rule_for(keys, path)
-    level = {"app": SAFE, "background": REVIEW}.get(kind, KEEP)
+    level = {"app": SAFE, "background": REVIEW, "simulator": REVIEW}.get(kind, KEEP)
     action = {"app": "quit", "background": "stop"}.get(kind)
-    if rule and not rule.closable:
+    if action == "quit" and not g["quittable"]:  # no id of its own: asking it to quit could reach another app
+        level, action = REVIEW, "stop"
+    if rule and not rule.closable and kind != "simulator":
         level, action = KEEP, None
-    app = (rule.app if rule else None) or _protected(g)
+    app = (rule.app if rule else None) or g["owner"]
     if app and level == SAFE:
         level = REVIEW
 
@@ -290,23 +334,31 @@ def build_groups(procs: list[dict], my_uid: int, self_pids: set[int]) -> list[di
     groups: dict[str, dict] = {}
     for p in procs:
         path = p["path"]
-        bundle = app_bundle(path)
-        key = bundle or Path(path).name or path
+        simulator = is_simulator(path)
+        bundle = None if simulator else app_bundle(path)
+        owner = "Xcode" if simulator else _protected_path(path) if bundle else protected_owner(p, by_pid)
+        # Programs are told apart by their file, never by name alone: different programs share names.
+        key = SIMULATOR if simulator else bundle or (f"{path} ({owner})" if owner else path)
         g = groups.get(key)
         if g is None:
             info = bundle_info(bundle) if bundle else {"bundle_id": "", "electron": False}
             name = Path(bundle).stem if bundle else (Path(path).name.lstrip("-") or path)  # "-zsh" is a login shell
-            g = groups[key] = {"key": key, "name": name,
+            if simulator:
+                name, info["bundle_id"] = SIMULATOR, "com.apple.iphonesimulator"
+            g = groups[key] = {"key": key, "name": name, "owner": owner, "simulator": simulator,
                                "path": bundle or path, "bundle": bundle, **info, "pids": [], "procs": [],
                                "uids": set(), "cpu": 0.0, "mem": 0, "age": 0, "self": False, "terminal": False}
         g["pids"].append(p["pid"])
-        g["procs"].append([p["pid"], path])
+        g["procs"].append([p["pid"], p.get("comm") or path])
         g["uids"].add(p["uid"])
         g["cpu"] += p["cpu"]
         g["mem"] += p["mem"]
         g["age"] = max(g["age"], p["age"])
         g["self"] = g["self"] or p["pid"] in self_pids
         g["terminal"] = g["terminal"] or _from_terminal(p, by_pid)
+    ids = Counter(g["bundle_id"] for g in groups.values())
+    for g in groups.values():
+        g["quittable"] = bool(g["bundle_id"]) and ids[g["bundle_id"]] == 1
     return sorted((classify(g, my_uid) for g in groups.values()), key=lambda g: -g["mem"])
 
 
@@ -327,6 +379,7 @@ def snapshot() -> dict:
     procs = parse_ps(run(["ps", "-axo", "pid=,ppid=,uid=,etime=,rss=,%cpu=,comm="], timeout=30, env=C_LOCALE).out)
     procs = [p for p in procs if p["ppid"] != os.getpid()]  # the ps command itself
     for p in procs:
+        p["comm"], p["path"] = p["path"], program_path(p["pid"]) or p["path"]
         if p["pid"] in stats:
             p["cpu"], p["mem"] = stats[p["pid"]]
     if 0 in stats and not any(p["pid"] == 0 for p in procs):  # ps doesn't list the kernel

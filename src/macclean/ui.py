@@ -154,6 +154,12 @@ def report_opened(path: str) -> None:
     say(f"  Saved at: {path}", "grey62")
 
 
+def unexpected(log_path: str) -> None:
+    console.print()
+    say("  Sorry, something went wrong and the tool had to stop.", "bold yellow")
+    say(f"  Technical details were saved at: {log_path}", "grey62")
+
+
 def list_failed(log_path: str) -> None:
     console.print()
     say("  Sorry, something went wrong and the list had to close.", "bold yellow")
@@ -354,8 +360,10 @@ def programs(top: list[dict]) -> None:
     for g in top:
         name = g["name"] + (f" ({g['count']})" if g["count"] > 1 else "")
         level = f"{PROC_LEVELS[g['level']]['icon']} {PROC_LEVEL_WORDS[g['level']]}"
-        if g["app"] and g["level"] != KEEP:
-            level += ", protected"
+        if g["kind"] == "simulator":
+            level = f"{PROC_LEVELS[g['level']]['icon']} close it in the Simulator app"
+        elif g["app"] and g["level"] != KEEP:
+            level += f", protected ({g['app']})"
         # Text() so names like "[x]" are shown as typed, not read as color codes
         table.add_row(str(g["number"]), Text(name), human_memory(g["mem"]), f"{g['cpu']:.0f}%", Text(level))
     console.print(table)
@@ -370,17 +378,20 @@ def low_space(free: int, below: int) -> None:
     console.print()
 
 
-def watch_status(cfg: dict, free: int, loaded: bool) -> None:
-    if cfg["enabled"] and loaded:
+def watch_status(cfg: dict, free: int, working: bool, checked: datetime | None) -> None:
+    if cfg["enabled"] and working:
         say(f"  Low-space alert: ON. You'll be alerted when free space drops below {cfg['below_gb']:g} GB.", "green")
     elif cfg["enabled"]:
         say("  Low-space alert: turned on, but its background check isn't running. Turn it on again to fix.",
             "yellow")
     else:
         say("  Low-space alert: OFF.")
+    if cfg["enabled"] and checked:
+        say(f"  Last check: {when(checked.isoformat())}", "grey62")
     say(f"  Free space right now: {human(free)}", "grey62")
 
 
 def wait_to_close() -> None:
     console.print()
+    say("  To pick what to delete, type macclean and choose 2.")
     ask("Press Enter to close this window...")
