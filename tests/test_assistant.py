@@ -383,3 +383,43 @@ def test_typing_the_key_shows_nothing_and_says_what_is_next(monkeypatch, capsys)
 def test_long_lines_keep_their_place_when_they_wrap(capsys):
     ui.say("  " + "word " * 40)
     assert all(line.startswith("  ") for line in capsys.readouterr().out.splitlines())
+
+
+def test_the_key_is_found_in_whatever_was_pasted():
+    for pasted in (KEY, f'  "{KEY}" ', f'export ANTHROPIC_API_KEY="{KEY}"', f"\x1b[200~{KEY}\x1b[201~", f"\u200f{KEY}\u200f"):
+        assert keychain.find_in(pasted) == KEY
+    assert keychain.find_in("hello") is None
+
+
+def test_a_key_typed_in_the_command_is_never_shown_or_used(monkeypatch, capsys):
+    saved = []
+    monkeypatch.setattr(keychain, "save", lambda k: saved.append(k) or True)
+    monkeypatch.setattr(keychain, "exists", lambda: False)
+    monkeypatch.setattr(assistant, "find_claude_code", lambda: None)
+    monkeypatch.setattr(cli, "interactive", lambda: True)
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: "")
+    for argv in (["key", "set", KEY], ["key", KEY], ["key", "set", f"\u200f{KEY}"]):
+        assert cli.main(argv) == 0
+    out, err = capsys.readouterr()
+    assert KEY not in out + err and "history" in out and saved == []
+
+
+def test_a_wrong_paste_can_be_tried_again(monkeypatch, capsys):
+    saved = []
+    monkeypatch.setattr(keychain, "save", lambda k: saved.append(k) or True)
+    monkeypatch.setattr(keychain, "exists", lambda: bool(saved))
+    monkeypatch.setattr(assistant, "api_library_installed", lambda: False)
+    monkeypatch.setattr(assistant, "find_claude_code", lambda: None)
+    monkeypatch.setattr(cli, "interactive", lambda: True)
+    typed = iter(["hello", f" {KEY} "])
+    monkeypatch.setattr(cli.getpass, "getpass", lambda prompt: next(typed))
+    assert cli.main(["key", "set"]) == 0
+    assert saved == [KEY] and "I got 5 characters" in capsys.readouterr().out
+
+
+def test_invisible_characters_after_a_command_are_ignored(monkeypatch, capsys):
+    monkeypatch.setattr(keychain, "exists", lambda: False)
+    monkeypatch.setattr(assistant, "find_claude_code", lambda: None)
+    assert cli.main(["key", "status", "\u200f", "\u00a0"]) == 0
+    assert cli.main(["key", "somewhere"]) == 1
+    assert "macclean key set" in capsys.readouterr().out

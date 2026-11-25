@@ -9,6 +9,7 @@ import re
 import signal
 import subprocess
 import sys
+import unicodedata
 
 from rich.text import Text
 
@@ -451,8 +452,16 @@ def cmd_ask(text: str | None = None) -> int:
     return 0
 
 
-def cmd_key(action: str = "status") -> int:
+def cmd_key(*words: str) -> int:
     """The user's own Claude API key: save it, remove it, or say where answers come from."""
+    action = words[0] if words else "status"
+    if any("sk-ant-" in w for w in words):  # never shown again, not even in an error message
+        say("  A key typed in the command itself can still be read in the Terminal history, so it isn't used.", "yellow")
+        say("  Safest: delete that key in the Claude Console, make a new one, and paste the new one below.", "yellow")
+        action = "set"
+    elif action not in ("status", "set", "remove"):
+        say("  Type one of these: macclean key, macclean key set, macclean key remove", "yellow")
+        return 1
     if action == "remove":
         say("  The key was removed from your Mac's Keychain." if keychain.remove() else "  Couldn't remove it.")
     elif action == "set":
@@ -461,11 +470,19 @@ def cmd_key(action: str = "status") -> int:
             return 1
         say("  Paste your Claude API key and press Enter. Nothing appears while you paste - that's normal.")
         say("  It is saved only in this Mac's Keychain. Just Enter = go back.", "grey62")
-        key = getpass.getpass("  > ").strip()
+        key = None
+        for _ in range(3):
+            pasted = getpass.getpass("  > ")
+            if not pasted.strip():
+                say("  Nothing was saved.")
+                return 0
+            key = keychain.find_in(pasted)
+            if key:
+                break
+            say(f"  I got {len(pasted.strip())} characters, but no Claude API key in them. A key starts with sk-ant- "
+                "Paste it again, or just press Enter to go back.", "yellow")
         if not key:
-            return 0
-        if not keychain.looks_right(key):
-            say("  That doesn't look like a Claude API key. It starts with sk-ant-", "yellow")
+            say("  Nothing was saved.")
             return 1
         if not keychain.save(key):
             say("  Your Mac's Keychain didn't accept it, so it wasn't saved.", "yellow")
@@ -614,6 +631,11 @@ def menu() -> int:
             say("  That number isn't in the menu. Try again.", "yellow")
 
 
+def visible(text: str) -> bool:
+    """False for text made only of invisible characters, like direction marks copied along with Arabic."""
+    return any(not c.isspace() and unicodedata.category(c) != "Cf" for c in text)
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="macclean",
@@ -643,11 +665,12 @@ def main(argv: list[str] | None = None) -> int:
     p_ask = sub.add_parser("ask", help="ask the smart assistant about your Mac, a file or a folder")
     p_ask.add_argument("text", nargs="*", help="a question, or a file or folder (you can drag it into Terminal)")
     p_key = sub.add_parser("key", help="use your own Claude API key (kept in the Keychain)")
-    p_key.add_argument("action", nargs="?", default="status", choices=["set", "remove", "status"])
+    # No "choices": argparse would repeat a key typed here by mistake in its error message.
+    p_key.add_argument("words", nargs="*", metavar="set | remove | status")
     p_watch = sub.add_parser("watch", help="get alerted when free disk space is low")
     p_watch.add_argument("action", nargs="?", default="status", choices=["on", "off", "status", "test", "check"])
     p_watch.add_argument("--below", type=float, metavar="GB", help="alert when free space is below this (default 20)")
-    args = parser.parse_args(argv)
+    args = parser.parse_args([a for a in (sys.argv[1:] if argv is None else argv) if not a or visible(a)])
 
     try:
         if args.command == "scan":
@@ -666,7 +689,7 @@ def main(argv: list[str] | None = None) -> int:
         if args.command == "ask":
             return cmd_ask(" ".join(args.text) or None)
         if args.command == "key":
-            return cmd_key(args.action)
+            return cmd_key(*args.words)
         if args.command == "watch":
             return cmd_watch(args.action, args.below)
         return menu()

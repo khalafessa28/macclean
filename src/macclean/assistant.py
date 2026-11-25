@@ -396,7 +396,7 @@ def fact_lines(facts: dict) -> list[tuple[str, str]]:
         least = "" if counts["complete"] else "at least "
         lines.append(("Your folders", f"{least}{counts['folders']:,} folders and {counts['files']:,} files "
                                       "(hidden and system folders not counted)"))
-        lines.append(("In each place", "; ".join(f"{name}: {direct:,} directly inside, {total:,} in all"
+        lines.append(("Folders in each", "; ".join(f"{name}: {direct:,} folders directly inside, {total:,} in all"
                                                  for name, (direct, total) in counts["places"].items())))
         if facts.get("scan_date"):
             lines.append(("Last scan", ago(facts["scan_date"])))

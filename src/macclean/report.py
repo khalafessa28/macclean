@@ -656,7 +656,7 @@ def _fact_rows(facts: dict) -> list[tuple[str, str]]:
         least = "" if counts["complete"] else "على الأقل "
         rows.append(("مجلداتك", f"{least}{counts['folders']:,} مجلد و {counts['files']:,} ملف (بدون المجلدات المخفية ومجلدات النظام)"))
         for name, (direct, total) in counts["places"].items():
-            rows.append((HOME_FOLDER_NAMES.get(name, name), f"{direct:,} مباشرة داخله، و {total:,} في المجموع"))
+            rows.append((HOME_FOLDER_NAMES.get(name, name), f"المجلدات مباشرة داخله: {direct:,}، وفي المجموع: {total:,}"))
         if facts.get("scan_date"):
             rows.append(("آخر فحص", escape(arabic_day(facts["scan_date"]))))
             rows.append(("آمن للحذف", _size(facts["totals"][SAFE])))

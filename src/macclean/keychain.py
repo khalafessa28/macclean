@@ -18,6 +18,12 @@ def looks_right(key: str) -> bool:
     return bool(_KEY.fullmatch(key))
 
 
+def find_in(text: str) -> str | None:
+    """The key inside what was pasted, which may have spaces, quotes or a whole export line around it."""
+    m = _KEY.search(text)
+    return m.group(0) if m else None
+
+
 def get() -> str | None:
     r = run(["security", "find-generic-password", "-s", SERVICE, "-a", ACCOUNT, "-w"], timeout=15)
     return r.out.strip() or None if r.ok else None
