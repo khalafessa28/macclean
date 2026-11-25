@@ -391,3 +391,36 @@ def test_restore_command_puts_an_item_back(home, capsys):
     assert item.exists()
     assert cli.cmd_restore(action["id"], assume_yes=True) == 1  # nothing left to put back
     assert "can't be put back" in capsys.readouterr().out
+
+
+def test_a_saved_scan_with_repeated_ids_opens_and_selects_the_right_item(home):
+    from macclean.browser import CleanupApp
+
+    a, b = make(home / "Downloads/a.dmg"), make(home / "Downloads/b.dmg")
+    findings = [finding(a, id="same", size=3_000), finding(b, id="same", size=2_000)]
+    store.save_scan(scan_with(findings))
+    app = CleanupApp(store.latest_scans(1)[0])
+
+    async def drive():
+        async with app.run_test() as pilot:
+            assert len(app.screen.visible()) == 2
+            await pilot.press("space")
+            assert [app.screen.by_id[i]["path"] for i in app.screen.selected] == [str(a)]
+
+    asyncio.run(drive())
+
+
+def test_an_unexpected_error_shows_plain_words_and_saves_the_details(home, capsys, monkeypatch):
+    from macclean import browser, cli
+
+    def broken(self):
+        secret_local = {"json": "like"}  # must never reach the screen
+        raise ValueError(f"broken list {len(secret_local)}")
+
+    monkeypatch.setattr(browser.ListScreen, "refresh_table", broken)
+    monkeypatch.setattr(browser.CleanupApp, "run", lambda self, run=browser.CleanupApp.run: run(self, headless=True))
+    assert cli.browse(scan_with([]), None, practice=False, open_report=False) == 1
+    out, err = capsys.readouterr()
+    assert "something went wrong" in out and "Nothing was deleted" not in out
+    assert "secret_local" not in out + err and "Traceback" not in out + err
+    assert "ValueError: broken list 1" in (store.LOGS_DIR / "error.log").read_text()

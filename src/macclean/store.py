@@ -8,12 +8,13 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import traceback
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 from macclean.rules import MB, REVIEW, SAFE
-from macclean.util import HOME
+from macclean.util import HOME, unique_ids
 
 APP_DIR = Path(HOME, "Library/Application Support/macclean")
 DB_PATH = APP_DIR / "macclean.db"
@@ -135,6 +136,18 @@ def log(line: str) -> None:
         pass
 
 
+def log_error(error: BaseException) -> Path:
+    """The technical details of an unexpected error, kept in a file instead of on the screen."""
+    path = LOGS_DIR / "error.log"
+    try:
+        LOGS_DIR.mkdir(parents=True, exist_ok=True)
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(f"--- {now()}\n{''.join(traceback.format_exception(error))}\n")
+    except OSError:
+        pass
+    return path
+
+
 # --- scans -------------------------------------------------------------------------
 
 def save_scan(scan: dict) -> int:
@@ -147,6 +160,9 @@ def save_scan(scan: dict) -> int:
 def _scan_from_row(row: sqlite3.Row) -> dict:
     scan = json.loads(row["data"])
     scan["scan_id"] = row["id"]
+    # Scans saved before ids were made unique could list two items under one id.
+    for f, unique in zip(scan["findings"], unique_ids([f["id"] for f in scan["findings"]])):
+        f["id"] = unique
     return scan
 
 

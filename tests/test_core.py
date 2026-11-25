@@ -1,7 +1,9 @@
+import json
+
 from macclean import report, store, system
 from macclean.rules import KEEP, REVIEW, SAFE
 from macclean.scanner import Finding, Scanner, display_command, protected_app
-from macclean.util import HOME, human, parse_du, to_data_path
+from macclean.util import HOME, CmdResult, human, parse_du, to_data_path, unique_ids
 
 DU_OUT = f"""100\t{HOME}/Library/Caches/JetBrains
 300\t{HOME}/Library/Caches/pip
@@ -143,3 +145,51 @@ def test_display_command_matches_what_the_cleanup_does():
     assert display_command(f(mode="contents", admin=True)).startswith('sudo find "/Users/old one" -mindepth 1')
     items = [{"path": "/a/Cache", "size": 1}, {"path": "/a/GPUCache", "size": 1}]
     assert display_command(f(mode="items", items=items)) == 'trash "/a/Cache" "/a/GPUCache"'
+
+
+def test_unique_ids_keeps_the_first_and_numbers_the_rest():
+    assert unique_ids(["a", "b", "a", "a"]) == ["a", "b", "a#2", "a#3"]
+    assert len(set(unique_ids(["a", "a", "a#2"]))) == 3
+
+
+def _runtime(version="27.2", **kw):
+    return {"platformIdentifier": "com.apple.platform.iphonesimulator", "version": version, "sizeBytes": 8_000_000_000,
+            "state": "Ready", "runtimeIdentifier": "com.apple.CoreSimulator.SimRuntime.iOS-27-2", **kw}
+
+
+def _runtimes(monkeypatch, data):
+    monkeypatch.setattr(system, "run", lambda args, **kw: CmdResult(0, json.dumps(data), ""))
+    return system.simulator_runtimes()
+
+
+def test_a_simulator_system_listed_twice_by_xcode_is_counted_once(monkeypatch):
+    special = "com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4"
+    found = _runtimes(monkeypatch, {
+        "UNUSABLE": _runtime(path="/assets/x", state="Unusable", runtimeIdentifier=special),
+        "READY": _runtime(path="/assets/x", runtimeIdentifier=special),
+        "PLAIN": _runtime(path="/images/y.dmg"),
+    })
+    assert {r["id"]: r["variant"] for r in found} == {"READY": "iPhone19,4", "PLAIN": ""}
+
+
+def _runtime_findings(runtimes):
+    s = Scanner()
+    s._developer_findings({"runtimes": runtimes, "brew": None, "node": None, "unavailable_sims": 0})
+    return s.findings
+
+
+def test_simulator_systems_with_the_same_version_have_different_ids_and_names(monkeypatch):
+    found = _runtimes(monkeypatch, {
+        "A": _runtime(path="/a", build="24B1"),
+        "B": _runtime(path="/b", build="24B2"),
+        "C": _runtime(path="/c", build="24B3", runtimeIdentifier="com.apple.CoreSimulator.SimRuntime.iOS-27-2-iPhone19-4"),
+        "D": _runtime("26.5", path="/d", build="23F7", runtimeIdentifier="com.apple.CoreSimulator.SimRuntime.iOS-26-5"),
+    })
+    findings = _runtime_findings(found)
+    assert {f.id: f.title_en for f in findings} == {
+        "sim-runtime:iOS-27.2-24B1": "iOS 27.2 simulator system (build 24B1)",
+        "sim-runtime:iOS-27.2-24B2": "iOS 27.2 simulator system (build 24B2)",
+        "sim-runtime:iOS-27.2-iPhone19,4": "iOS 27.2 simulator system (iPhone19,4)",
+        "sim-runtime:iOS-26.5": "iOS 26.5 simulator system",  # nothing to tell apart: the id stays as before
+    }
+    assert len({f.title for f in findings}) == 4

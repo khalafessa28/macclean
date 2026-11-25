@@ -305,6 +305,13 @@ class CleanupApp(App[int | None]):
     def on_mount(self) -> None:
         self.push_screen(self.list_screen)
 
+    def _fatal_error(self) -> None:
+        """Textual calls this after an unexpected error, and its own version fills the screen with code.
+        The details go to a file instead; cli.browse tells the user in plain words."""
+        if self._exception:
+            store.log_error(self._exception)
+        self.panic()
+
 
 class ListScreen(Screen):
     """The list of everything the scan found."""

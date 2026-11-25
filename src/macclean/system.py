@@ -170,7 +170,11 @@ def tool_installed(apps: list[dict], app_names: tuple[str, ...] = (), clis: tupl
     return any(_norm(a["name"]).startswith(w) for a in apps for w in wanted)
 
 
+_RUNTIME_VARIANT = re.compile(r"\.SimRuntime\.[A-Za-z]+(?:-\d+)+-([A-Za-z].*)$")
+
+
 def simulator_runtimes() -> list[dict]:
+    """Every simulator system on disk, once. simctl can list the same one under several ids."""
     r = run(["xcrun", "simctl", "runtime", "list", "-j"], timeout=60)
     if not r.ok:
         return []
@@ -178,17 +182,26 @@ def simulator_runtimes() -> list[dict]:
         data = json.loads(r.out)
     except json.JSONDecodeError:
         return []
-    runtimes = []
-    for rid, info in data.items():
+    runtimes, seen = [], set()
+    # The usable entry comes first, so it is the one kept when several point to the same files.
+    for rid, info in sorted(data.items(), key=lambda kv: kv[1].get("state") != "Ready"):
+        path = info.get("path", "")
+        if path and path in seen:
+            continue
+        seen.add(path)
         platform = info.get("platformIdentifier", "").replace("com.apple.platform.", "")
         platform = {"iphonesimulator": "iOS", "watchsimulator": "watchOS", "appletvsimulator": "tvOS",
                     "xrsimulator": "visionOS"}.get(platform, platform)
+        # Some are made for one device model: "...SimRuntime.iOS-27-2-iPhone19-4" -> "iPhone19,4".
+        variant = _RUNTIME_VARIANT.search(info.get("runtimeIdentifier") or "")
         runtimes.append({
             "id": rid,
             "platform": platform,
             "version": info.get("version", ""),
+            "build": info.get("build", ""),
+            "variant": variant.group(1).replace("-", ",") if variant else "",
             "size": info.get("sizeBytes") or 0,
-            "path": info.get("path", ""),
+            "path": path,
             "last_used": info.get("lastUsedAt"),
         })
     return runtimes

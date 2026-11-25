@@ -113,6 +113,19 @@ def is_under(path: str, parent: str) -> bool:
     return path == parent or path.startswith(parent + "/")
 
 
+def unique_ids(ids: list[str]) -> list[str]:
+    """The same ids in the same order, with "#2", "#3"... added to any that repeat."""
+    seen: set[str] = set()
+    out = []
+    for base in ids:
+        new, n = base, 2
+        while new in seen:
+            new, n = f"{base}#{n}", n + 1
+        seen.add(new)
+        out.append(new)
+    return out
+
+
 # --- formatting -------------------------------------------------------------
 
 def human(n: int | None) -> str:

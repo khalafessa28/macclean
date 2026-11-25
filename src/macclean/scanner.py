@@ -12,6 +12,7 @@ import platform
 import re
 import socket
 import time
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import asdict, dataclass, field
 from datetime import datetime
@@ -19,7 +20,8 @@ from pathlib import Path
 
 from macclean import __version__, rules, system
 from macclean.rules import GB, KEEP, MB, REVIEW, SAFE
-from macclean.util import DATA_VOLUME, HOME, DuTree, allocated_size, du, is_under, run, to_data_path
+from macclean.util import (DATA_VOLUME, HOME, DuTree, allocated_size, du, is_under, run, to_data_path,
+                           unique_ids)
 
 SCHEMA_VERSION = 2  # 2: English texts (*_en) and the 'items' mode
 DEFAULT_MIN = 20 * MB
@@ -269,7 +271,8 @@ class Scanner:
         self.findings = [f for f in self.findings if f.size is None or f.size >= f.min_size]
         self._dedupe()
         self.findings = [f for f in self.findings if f.size is None or f.size >= f.min_size]
-        for f in self.findings:
+        for f, unique in zip(self.findings, unique_ids([f.id for f in self.findings])):
+            f.id = unique  # the list, the history and the report all tell items apart by id
             f.command = display_command(f)
         self.findings.sort(key=lambda f: -(f.size or 0))
         rep.done("analyze")
@@ -382,17 +385,28 @@ class Scanner:
                                     "Delete them if you no longer use the old version.")
 
     def _developer_findings(self, dev: dict) -> None:
+        same = Counter((rt["platform"], rt["version"], rt["variant"]) for rt in dev["runtimes"])
         for rt in dev["runtimes"]:
+            # Systems with the same version are told apart by device model, then by build number.
+            key = (rt["platform"], rt["version"], rt["variant"])
+            extra = [rt["variant"]] if rt["variant"] else []
+            extra_ar, extra_en = list(extra), list(extra)
+            if same[key] > 1 and rt["build"]:
+                extra.append(rt["build"])
+                extra_ar.append(f"الإصدار الداخلي {rt['build']}")
+                extra_en.append(f"build {rt['build']}")
+            rt_id = "-".join(["sim-runtime:" + rt["platform"], rt["version"], *extra])
+            label_ar = f" ({'، '.join(extra_ar)})" if extra else ""
+            label_en = f" ({', '.join(extra_en)})" if extra else ""
             last = rt["last_used"]
             note = f"آخر استخدام: {last[:10]}" if last else "لم يُستخدم على هذا الجهاز بعد"
             note_en = f"Last used: {last[:10]}" if last else "Not used on this Mac yet"
-            self._add(id=f"sim-runtime:{rt['platform']}-{rt['version']}",
-                      title=f"نظام محاكاة {rt['platform']} {rt['version']}", path=rt["path"], size=rt["size"],
+            self._add(id=rt_id, title=f"نظام محاكاة {rt['platform']} {rt['version']}{label_ar}", path=rt["path"], size=rt["size"],
                       level=REVIEW, category="developer", app="Xcode",
                       why=f"نظام تشغيل كامل يستخدمه Xcode لتشغيل أجهزة المحاكاة بإصدار {rt['version']}.",
                       effect=f"لن تستطيع تشغيل المحاكي بإصدار {rt['version']} حتى تنزّله من Xcode من جديد.",
                       mode="info", command=f"xcrun simctl runtime delete {rt['id']}", note=note, note_en=note_en,
-                      title_en=f"{rt['platform']} {rt['version']} simulator system",
+                      title_en=f"{rt['platform']} {rt['version']} simulator system{label_en}",
                       why_en=f"A full operating system Xcode uses to run {rt['version']} simulators.",
                       effect_en=f"You can't run the {rt['version']} simulator until you download it again in Xcode.")
 

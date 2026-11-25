@@ -55,7 +55,15 @@ def browse(scan: dict, diff: dict | None, practice: bool, open_report: bool = Tr
     """The list in the terminal. After a cleanup, the Arabic report of what was done opens."""
     from macclean.browser import CleanupApp  # Textual loads only when the list is shown
 
-    cleanup_id = CleanupApp(scan, diff, practice).run()
+    app = CleanupApp(scan, diff, practice)
+    cleanup_id = app.run()
+    if app.return_code:
+        ui.list_failed(str(store.LOGS_DIR / "error.log"))
+        if open_report:
+            path = report.write_report(scan, diff)
+            report.open_report(path)
+            ui.report_opened(str(path))
+        return 1
     if not cleanup_id:
         say("\n  Nothing was deleted.", "bold")
         return 0

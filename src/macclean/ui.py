@@ -152,6 +152,13 @@ def report_opened(path: str) -> None:
     say(f"  Saved at: {path}", "grey62")
 
 
+def list_failed(log_path: str) -> None:
+    console.print()
+    say("  Sorry, something went wrong and the list had to close.", "bold yellow")
+    say("  If a cleanup had already started, what it did is in the history (menu 3).")
+    say(f"  Technical details were saved at: {log_path}", "grey62")
+
+
 # --- cleanups and history -------------------------------------------------------
 
 STATE_TEXT = {
