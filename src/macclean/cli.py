@@ -353,6 +353,10 @@ def explain(facts: dict, question: str | None = None) -> None:
     if not interactive():
         say("  To ask about it, run this in a Terminal window. Nothing was sent.", "grey62")
         return
+    if isinstance(chat, assistant.ClaudeCodeChat) and assistant.claude_code_signed_in(chat.claude) is False:
+        say(f"  {assistant.SIGN_IN}", "yellow")
+        say("  Nothing was sent.", "grey62")
+        return
     convo = assistant.Conversation(facts, chat)
     if question:
         if not ui.ask_yes_no(f"Send your question and only the facts above to {chat.label}?"):
@@ -477,14 +481,14 @@ def cmd_key(action: str = "status") -> int:
     if keychain.exists() and not assistant.api_library_installed():
         say("  One more step before the key can be used. Run this once in Terminal:", "yellow")
         say(f"  {assistant.install_command()}", "bold")
-    ui.assistant_status(assistant.engine(), keychain.exists())
+    ui.assistant_status(assistant.engine(), keychain.exists(), assistant.claude_code_signed_in())
     return 0
 
 
 def key_menu() -> None:
     ui.header("Smart assistant settings")
     saved = keychain.exists()
-    ui.assistant_status(assistant.engine(), saved)
+    ui.assistant_status(assistant.engine(), saved, assistant.claude_code_signed_in())
     console.print()
     say(f"    1   {'Change' if saved else 'Add'} my Claude API key", "bold")
     if saved:

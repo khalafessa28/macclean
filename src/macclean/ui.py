@@ -324,9 +324,15 @@ def facts(lines: list[tuple[str, str]]) -> None:
     console.print(Padding.indent(table, 2))
 
 
-def assistant_status(engine: str, key_saved: bool) -> None:
+def assistant_status(engine: str, key_saved: bool, signed_in: bool | None = None) -> None:
     if engine == "off":
         say("  Smart answers are off. Add a Claude API key, or install Claude Code and sign in.", "yellow")
+        return
+    if engine == "Claude Code" and signed_in is False:
+        say("  Smart answers don't work yet: Claude Code is installed, but not signed in.", "yellow")
+        say("  Sign in by typing this in Terminal: claude auth login")
+        say("  Or add your own Claude API key (menu 9, or: macclean key set).")
+        say(f"  API key in the Keychain: {'yes' if key_saved else 'no'}", "grey62")
         return
     say(f"  Answers come from: {engine}", "green")
     if engine == "Claude API":

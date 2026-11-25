@@ -122,11 +122,11 @@ def test_claude_code_chat_runs_without_tools_and_resends_history(tmp_path):
 def test_claude_code_chat_errors_are_plain_sentences(tmp_path):
     chat = assistant.ClaudeCodeChat("/bin/claude", runner=lambda a, **k: CmdResult(1, "", "Not logged in\n"))
     chat.workdir = tmp_path
-    with pytest.raises(assistant.AssistantError, match="sign in again"):
+    with pytest.raises(assistant.AssistantError, match="isn't signed in"):
         chat.send("q")
     expired = "Failed to authenticate: OAuth session expired and could not be refreshed"
     chat.runner = lambda a, **k: CmdResult(1, json.dumps({"is_error": True, "result": expired}), "")
-    with pytest.raises(assistant.AssistantError, match="/login"):
+    with pytest.raises(assistant.AssistantError, match="claude auth login"):
         chat.send("q")
     assert chat.history == []
     chat.runner = lambda a, **k: CmdResult(0, json.dumps({"is_error": True, "result": "Invalid API key"}), "")
@@ -315,6 +315,24 @@ def test_opening_never_starts_an_app(monkeypatch, tmp_path):
 def test_the_answer_page_about_the_mac(tmp_path):
     html = report.render_answer_html(MAC, "جواب", "Claude Code", "2026-11-25T10:00:00+03:00")
     assert "إجابات عن جهازك" in html and "1,234 مجلد" in html and "سطح المكتب" in html
+
+
+def test_a_signed_out_claude_code_is_said_before_asking_anything(monkeypatch, capsys):
+    monkeypatch.setattr(assistant, "open_chat", lambda: assistant.ClaudeCodeChat("/bin/claude"))
+    monkeypatch.setattr(assistant, "run", lambda args, **kw: CmdResult(1, '{"loggedIn": false}', ""))
+    monkeypatch.setattr(cli, "interactive", lambda: True)
+    monkeypatch.setattr(ui, "ask_yes_no", lambda *a, **kw: pytest.fail("asked although it can't answer"))
+    monkeypatch.setattr(ui, "ask", lambda *a, **kw: pytest.fail("asked although it can't answer"))
+    cli.explain(MAC, "how many folders?")
+    out = " ".join(capsys.readouterr().out.split())
+    assert "claude auth login" in out and "Nothing was sent" in out
+    ui.assistant_status("Claude Code", False, assistant.claude_code_signed_in("/bin/claude"))
+    out = " ".join(capsys.readouterr().out.split())
+    assert "don't work yet" in out and "isn't required" not in out
+
+    for printed, expected in (('{"loggedIn": true}', True), ("unknown command", None), ("[]", None)):
+        monkeypatch.setattr(assistant, "run", lambda args, printed=printed, **kw: CmdResult(0, printed, ""))
+        assert assistant.claude_code_signed_in("/bin/claude") is expected
 
 
 def test_no_page_opens_when_there_is_no_answer(monkeypatch, capsys):

@@ -536,13 +536,14 @@ class ApiChat:
         return "".join(b.text for b in response.content if b.type == "text").strip()
 
 
+SIGN_IN = ("Claude Code isn't signed in. Sign in by typing this in Terminal: claude auth login   "
+           "Or add your own Claude API key in menu 9.")
 _SIGNED_OUT = re.compile(r"authenticat|oauth|log(ged)? ?in\b|sign(ed)? ?in\b", re.IGNORECASE)
 
 
 def _claude_code_error(detail: str) -> AssistantError:
     if _SIGNED_OUT.search(detail):
-        return AssistantError("Claude Code needs you to sign in again: type claude in Terminal, then /login. "
-                              "Or add your own Claude API key in menu 9.")
+        return AssistantError(SIGN_IN)
     return AssistantError("Claude Code didn't answer" + (f": {detail[:200]}" if detail else "."))
 
 
@@ -602,6 +603,18 @@ def api_library_installed() -> bool:
 
 def install_command() -> str:
     return f"uv tool install --reinstall --editable {shlex.quote(str(Path(__file__).resolve().parents[2]))}"
+
+
+def claude_code_signed_in(claude: str | None = None) -> bool | None:
+    """Whether Claude Code has an account to answer with. None when it can't say."""
+    claude = claude or find_claude_code()
+    if not claude:
+        return False
+    try:
+        status = json.loads(run([claude, "auth", "status"], timeout=20).out)
+        return bool(status["loggedIn"])
+    except (ValueError, KeyError, TypeError):  # an older Claude Code: the answer itself will tell
+        return None
 
 
 def engine() -> str:
